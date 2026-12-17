@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>VNT 服务端管理后台</title>
+    <link rel="stylesheet" href="css/vnts.css">
+</head>
+<body>
+
+<header class="topbar">
+    <div class="brand">VNT <small>服务端管理后台</small></div>
+    <div class="ver-badge">
+        <b id="verText">服务端 v-</b>
+        <span id="verSerial">序列号 -</span>
+        <span id="verPort">端口 -</span>
+    </div>
+    <div class="topbar-right">
+        <label class="switch" title="每 5 秒自动刷新组网与设备列表">
+            <input type="checkbox" id="autoRefresh" checked> 自动刷新
+        </label>
+        <button class="tb-btn" id="btnSys">系统信息</button>
+        <button class="tb-btn" id="btnRefresh">刷新</button>
+        <button class="tb-btn primary" id="btnSub">生成订阅</button>
+        <button class="tb-btn" id="btnLogout">退出登录</button>
+    </div>
+</header>
+
+<div class="layout">
+    <aside class="sidebar">
+        <div class="side-title">
+            <span>组网 token</span>
+            <span id="groupCount">(0)</span>
+        </div>
+        <input type="text" class="side-filter" id="filterInput" placeholder="过滤 token…">
+        <div class="group-list" id="groupList"></div>
+    </aside>
+
+    <section class="content">
+        <div class="empty" id="emptyTip">请选择左侧组网 token 查看该组网的设备列表</div>
+
+        <div id="groupPanel" style="display:none">
+            <div class="panel-head">
+                <h2 id="groupTitle"></h2>
+                <span class="tag">组网 token</span>
+                <button class="mini-btn" id="tokenCopy">复制 token</button>
+            </div>
+
+            <div class="cards" id="netCards"></div>
+
+            <div class="table-wrap">
+                <table id="deviceTable">
+                    <thead>
+                    <tr>
+                        <th>虚拟 IP</th>
+                        <th>名称</th>
+                        <th>设备 ID</th>
+                        <th>客户端版本</th>
+                        <th>状态</th>
+                        <th>来源地址</th>
+                        <th>加密</th>
+                        <th>流量 / NAT</th>
+                        <th>最后注册时间</th>
+                        <th>操作</th>
+                    </tr>
+                    </thead>
+                    <tbody id="deviceBody"></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+</div>
+
+<!-- 系统信息 -->
+<div class="modal" id="sysModal">
+    <div class="modal-box">
+        <div class="modal-head">
+            <h3>服务端信息</h3>
+            <button class="x" data-close="sysModal">&times;</button>
+        </div>
+        <div class="modal-body" id="sysBody"></div>
+        <div class="modal-foot">
+            <button class="tb-btn" data-close="sysModal" style="background:#fff;color:#1f2937;border-color:#e4e8ee">关闭</button>
+        </div>
+    </div>
+</div>
+
+<!-- WireGuard 接入 -->
+<div class="modal" id="wgModal">
+    <div class="modal-box">
+        <div class="modal-head">
+            <h3>WireGuard 接入配置</h3>
+            <button class="x" data-close="wgModal">&times;</button>
+        </div>
+        <div class="modal-body">
+            <p class="hint" id="wgMeta"></p>
+            <div class="qr-box" id="wgQr"></div>
+            <div class="field">
+                <div class="row-between">
+                    <label>配置内容</label>
+                    <button class="mini-btn" id="wgCopy">复制</button>
+                </div>
+                <textarea id="wgText" rows="14" readonly></textarea>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- 生成订阅 -->
+<div class="modal" id="subModal">
+    <div class="modal-box wide">
+        <div class="modal-head">
+            <h3>生成客户端订阅配置</h3>
+            <button class="x" data-close="subModal">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div class="alert" id="subAlert"></div>
+
+            <fieldset>
+                <legend>基础</legend>
+                <div class="form-grid">
+                    <div class="field">
+                        <label for="subToken">组网 token（必填）</label>
+                        <input type="text" id="subToken" placeholder="组网 token">
+                    </div>
+                    <div class="field">
+                        <label for="subName">设备名称</label>
+                        <input type="text" id="subName" placeholder="留空则由客户端自定">
+                    </div>
+                    <div class="field">
+                        <label for="subDeviceId">设备 ID</label>
+                        <input type="text" id="subDeviceId" placeholder="留空则由客户端自动生成">
+                    </div>
+                    <div class="field">
+                        <label for="subIp">指定虚拟 IP</label>
+                        <input type="text" id="subIp" placeholder="如 10.26.0.8，留空自动分配">
+                    </div>
+                </div>
+            </fieldset>
+
+            <fieldset>
+                <legend>网络</legend>
+                <div class="form-grid">
+                    <div class="field">
+                        <label for="subServer">服务端地址（每行一个，留空取当前访问地址）</label>
+                        <textarea id="subServer" rows="2" placeholder="tcp://1.2.3.4:29872&#10;udp://1.2.3.4:29872"></textarea>
+                    </div>
+                    <div class="field">
+                        <label for="subStun">STUN 服务器（每行一个，留空用内置默认）</label>
+                        <textarea id="subStun" rows="2" placeholder="stun://stun.l.google.com:19302"></textarea>
+                    </div>
+                    <div class="field">
+                        <label for="subDns">DNS（每行一个）</label>
+                        <textarea id="subDns" rows="2" placeholder="223.5.5.5"></textarea>
+                    </div>
+                    <div class="field">
+                        <label for="subMtu">MTU</label>
+                        <input type="number" id="subMtu" placeholder="留空默认 1380">
+                    </div>
+                    <div class="field">
+                        <label for="subIn">点对网入站网段（每行一个）</label>
+                        <textarea id="subIn" rows="2" placeholder="192.168.1.0/24"></textarea>
+                    </div>
+                    <div class="field">
+                        <label for="subOut">点对网出站网段（每行一个）</label>
+                        <textarea id="subOut" rows="2" placeholder="0.0.0.0/0"></textarea>
+                    </div>
+                </div>
+            </fieldset>
+
+            <fieldset>
+                <legend>加密与通道</legend>
+                <div class="form-grid">
+                    <div class="field">
+                        <label for="subPassword">客户端间加密密码</label>
+                        <input type="text" id="subPassword" placeholder="留空则不加密">
+                    </div>
+                    <div class="field">
+                        <label for="subCipher">加密模式</label>
+                        <select id="subCipher">
+                            <option value="">默认</option>
+                            <option value="aes_gcm">aes_gcm</option>
+                            <option value="chacha20_poly1305">chacha20_poly1305</option>
+                            <option value="aes_cbc">aes_cbc</option>
+                            <option value="aes_ecb">aes_ecb</option>
+                            <option value="sm4_cbc">sm4_cbc</option>
+                            <option value="xor">xor</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="subChannel">使用通道</label>
+                        <select id="subChannel">
+                            <option value="">默认(all)</option>
+                            <option value="p2p">p2p</option>
+                            <option value="relay">relay</option>
+                            <option value="all">all</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="subPunch">打洞方式</label>
+                        <select id="subPunch">
+                            <option value="">默认</option>
+                            <option value="all">all</option>
+                            <option value="ipv4">ipv4</option>
+                            <option value="ipv6">ipv6</option>
+                            <option value="ipv4-tcp">ipv4-tcp</option>
+                            <option value="ipv6-tcp">ipv6-tcp</option>
+                            <option value="none">none</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="checks" style="margin-top:12px">
+                    <label><input type="checkbox" id="subAutoSubnet"> 子网代理自动纳管（上报本机出站网段，并自动使用其它设备上报的网段生成路由）</label>
+                    <label><input type="checkbox" id="subTcp"> 强制 TCP</label>
+                    <label><input type="checkbox" id="subServerEncrypt"> 加密客户端与服务端通信</label>
+                    <label><input type="checkbox" id="subFinger"> 数据指纹校验</label>
+                </div>
+                <p class="hint">未填写的项不会写入配置，客户端将使用自带默认值。</p>
+            </fieldset>
+
+            <div class="result-block" id="subResult">
+                <div class="field">
+                    <div class="row-between">
+                        <label>订阅链接（客户端填入后自动拉取配置）</label>
+                        <button class="mini-btn" id="subCopy">复制链接</button>
+                    </div>
+                    <textarea id="subUrl" rows="3" readonly></textarea>
+                </div>
+                <div class="field">
+                    <div class="row-between">
+                        <label>配置内容（YAML）</label>
+                        <button class="mini-btn" id="cfgCopy">复制配置</button>
+                    </div>
+                    <textarea id="subConfig" rows="14" readonly></textarea>
+                </div>
+            </div>
+        </div>
+        <div class="modal-foot">
+            <button class="tb-btn" data-close="subModal" style="background:#fff;color:#1f2937;border-color:#e4e8ee">关闭</button>
+            <button class="tb-btn primary" id="subConfirm">生成</button>
+        </div>
+    </div>
+</div>
+
+<script src="js/qrcode.min.js"></script>
+<script src="js/vnts.js"></script>
+</body>
+</html>
