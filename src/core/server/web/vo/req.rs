@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -94,4 +95,55 @@ pub struct SubscriptionReq {
     pub allow_wire_guard: Option<bool>,
     /// 本地出口网卡名称
     pub local_dev: Option<String>,
+}
+
+/// 保存 token 白名单的请求
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WhiteTokenSaveReq {
+    /// 是否启用白名单限制；false 表示不限制任何 token
+    #[serde(default)]
+    pub enabled: bool,
+    /// 允许组网的 token 列表
+    #[serde(default)]
+    pub tokens: Vec<String>,
+}
+
+/// 保存 token 在线设备数上限的请求
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TokenLimitSaveReq {
+    /// 是否启用数量限制；false 表示不限制任何 token
+    pub enabled: bool,
+    /// 未单独设置的 token 使用的默认上限(1-255)
+    pub default: u16,
+    /// token -> 上限(1-255)
+    pub tokens: BTreeMap<String, u16>,
+}
+
+impl Default for TokenLimitSaveReq {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default: crate::core::store::token_limit_store::LIMIT_DEFAULT,
+            tokens: BTreeMap::new(),
+        }
+    }
+}
+
+/// 子网代理网段启用/停用请求
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SubnetSwitchReq {
+    /// 组网 token
+    pub group: String,
+    /// 上报该网段的设备虚拟 IP
+    pub virtual_ip: Ipv4Addr,
+    /// 网络地址
+    pub network: Ipv4Addr,
+    /// 掩码位数，如 24
+    pub prefix: u8,
+    /// true 启用下发，false 停用
+    pub enabled: bool,
+    /// 启用时该网段已被其它设备占用，管理员确认后置 true 表示抢占
+    #[serde(default)]
+    pub force: bool,
 }

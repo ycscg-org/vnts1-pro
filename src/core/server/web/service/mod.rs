@@ -10,12 +10,17 @@ use crossbeam_utils::atomic::AtomicCell;
 use ipnetwork::Ipv4Network;
 use rsa::rand_core::RngCore;
 
-use crate::core::entity::WireGuardConfig;
+use crate::core::entity::{is_out_ip_stale, WireGuardConfig};
 
-use crate::core::server::web::vo::req::{CreateWGData, CreateWgConfig, LoginData, RemoveClientReq};
-use crate::core::server::web::vo::res::{
-    ClientInfo, ClientStatusInfo, GroupList, NetworkInfo, VersionInfo, WGData, WgConfig,
+use crate::core::server::web::vo::req::{
+    CreateWGData, CreateWgConfig, LoginData, RemoveClientReq, SubnetSwitchReq, TokenLimitSaveReq,
+    WhiteTokenSaveReq,
 };
+use crate::core::server::web::vo::res::{
+    ClientInfo, ClientStatusInfo, GroupList, NetworkInfo, SubnetInfo, TokenLimitInfo, VersionInfo,
+    WhiteTokenInfo, WGData, WgConfig,
+};
+use crate::core::store::token_limit_store::{LIMIT_MAX, LIMIT_MIN};
 use crate::core::service::server::{generate_ip, RegisterClientRequest};
 use crate::core::store::cache::AppCache;
 use crate::ConfigInfo;
@@ -51,12 +56,16 @@ impl VntsWebService {
             gateway: self.config.gateway,
             netmask: self.config.netmask,
             broadcast: self.config.broadcast,
-            white_token: self.config.white_token.as_ref().map(|tokens| {
-                let mut list: Vec<String> = tokens.iter().cloned().collect();
-                list.sort();
-                list
-            }),
+            white_token: {
+                let cfg = self.cache.token_store.get();
+                if cfg.enabled {
+                    Some(cfg.tokens)
+                } else {
+                    None
+                }
+            },
             check_finger: self.config.check_finger,
+            token_limit: self.token_limit(),
         }
     }
 }
@@ -85,6 +94,54 @@ impl VntsWebService {
     pub fn check_auth(&self, auth: &String) -> bool {
         self.cache.auth_map.get(auth).is_some()
     }
+    /// 读取 token 白名单设置
+    pub fn white_token(&self) -> WhiteTokenInfo {
+        let cfg = self.cache.token_store.get();
+        WhiteTokenInfo {
+            enabled: cfg.enabled,
+            tokens: cfg.tokens,
+        }
+    }
+
+    /// 保存 token 白名单设置（立即落盘、立即生效）
+    pub fn white_token_save(&self, req: WhiteTokenSaveReq) -> WhiteTokenInfo {
+        self.cache.token_store.save(req.enabled, req.tokens);
+        let info = self.white_token();
+        log::info!(
+            "token白名单已更新: enabled={}, tokens={:?}",
+            info.enabled,
+            info.tokens
+        );
+        info
+    }
+
+    /// 读取 token 在线设备数上限设置
+    pub fn token_limit(&self) -> TokenLimitInfo {
+        let cfg = self.cache.token_limit_store.get();
+        TokenLimitInfo {
+            enabled: cfg.enabled,
+            default: cfg.default,
+            tokens: cfg.tokens,
+            min: LIMIT_MIN,
+            max: LIMIT_MAX,
+        }
+    }
+
+    /// 保存 token 在线设备数上限设置（立即落盘、立即生效）
+    pub fn token_limit_save(&self, req: TokenLimitSaveReq) -> TokenLimitInfo {
+        self.cache
+            .token_limit_store
+            .save(req.enabled, req.default, req.tokens);
+        let info = self.token_limit();
+        log::info!(
+            "token在线设备数上限已更新: enabled={}, default={}, tokens={:?}",
+            info.enabled,
+            info.default,
+            info.tokens
+        );
+        info
+    }
+
     pub fn group_list(&self) -> GroupList {
         let group_list: Vec<String> = self
             .cache
@@ -144,6 +201,7 @@ impl VntsWebService {
             virtual_ip,
             gateway,
             netmask,
+            ip_start: self.config.ip_start,
             allow_ip_change: false,
             device_id: device_id.clone(),
             version: String::from("wg"),
@@ -261,6 +319,18 @@ impl VntsWebService {
                     virtual_ip: info.virtual_ip.into(),
                     status_info,
                     last_join_time: info.last_join_time.format("%Y-%m-%d %H:%M:%S").to_string(),
+                    out_ips: info
+                        .out_ips
+                        .iter()
+                        .map(|e| SubnetInfo {
+                            network: e.network.into(),
+                            prefix: e.mask.count_ones() as u8,
+                            cidr: e.cidr(),
+                            enabled: e.enabled,
+                            manual: e.manual,
+                        })
+                        .collect(),
+                    stale: is_out_ip_stale(info),
                     wg_config: wg_config.map(|v| v.into()),
                 };
                 network.clients.push(client_info);
@@ -272,6 +342,89 @@ impl VntsWebService {
         } else {
             None
         }
+    }
+
+    /// 启用/停用某台设备上报的子网代理网段
+    ///
+    /// - 首次操作记为人工设置并立即落盘，之后该网段不再按规则自动重算；
+    /// - 启用时若同组已有其它设备在用同一网段：未确认(force=false)直接返回错误由界面弹窗，
+    ///   确认后(force=true)把占用方停用并落盘，即抢占；
+    /// - 变更后递增纪元号，在线客户端下一次心跳即可拉到新的路由，无需重连。
+    pub fn subnet_switch(&self, req: SubnetSwitchReq) -> Result<(), String> {
+        let group = req.group.clone();
+        let virtual_ip: u32 = req.virtual_ip.into();
+        let prefix = req.prefix;
+        if prefix == 0 || prefix > 32 {
+            return Err("掩码不合法".to_string());
+        }
+        let mask: u32 = if prefix >= 32 {
+            u32::MAX
+        } else {
+            (!0u32) << (32 - prefix)
+        };
+        let network: u32 = u32::from(req.network) & mask;
+
+        if let Some(info) = self.cache.virtual_network.get(&group) {
+            let mut guard = info.write();
+            // 启用时先看同组是否有别的设备正在使用该网段
+            let mut taken: Vec<(u32, String)> = Vec::new();
+            if req.enabled {
+                for (ip, client) in guard.clients.iter() {
+                    if *ip == virtual_ip {
+                        continue;
+                    }
+                    if client
+                        .out_ips
+                        .iter()
+                        .any(|e| e.enabled && e.mask == mask && (e.network & mask) == network)
+                    {
+                        taken.push((*ip, client.name.clone()));
+                    }
+                }
+            }
+            if !taken.is_empty() && !req.force {
+                let names = taken
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<&str>>()
+                    .join("、");
+                return Err(format!(
+                    "网段 {}/{} 正在被设备[{}]使用，确认后将从其处移出",
+                    req.network, prefix, names
+                ));
+            }
+            // 管理员已确认：把占用方的这条网段停用并落盘
+            for (ip, _) in taken.iter() {
+                if let Some(other) = guard.clients.get_mut(ip) {
+                    if let Some(entry) = other
+                        .out_ips
+                        .iter_mut()
+                        .find(|e| e.mask == mask && (e.network & mask) == network)
+                    {
+                        entry.enabled = false;
+                        entry.manual = true;
+                    }
+                }
+                self.cache.subnet_store.set(&group, *ip, network, mask, false);
+            }
+            // 更新本条记录的状态
+            if let Some(client) = guard.clients.get_mut(&virtual_ip) {
+                if let Some(entry) = client
+                    .out_ips
+                    .iter_mut()
+                    .find(|e| e.network == network && e.mask == mask)
+                {
+                    entry.enabled = req.enabled;
+                    entry.manual = true;
+                }
+            }
+            // 纪元号自增，触发在线客户端重新拉取设备列表
+            guard.epoch += 1;
+        }
+        self.cache
+            .subnet_store
+            .set(&group, virtual_ip, network, mask, req.enabled);
+        Ok(())
     }
 }
 

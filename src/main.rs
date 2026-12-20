@@ -4,7 +4,6 @@ use base64::engine::general_purpose;
 use base64::Engine;
 use boringtun::x25519::{PublicKey, StaticSecret};
 use clap::Parser;
-use std::collections::HashSet;
 use std::fmt::{Debug, Display, Formatter};
 use std::io;
 use std::io::Write;
@@ -12,6 +11,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use crate::cipher::RsaCipher;
+use crate::core::store::token_store::TokenStore;
 
 mod cipher;
 mod core;
@@ -43,6 +43,9 @@ pub struct StartArgs {
     /// 子网掩码，例如 --netmask 255.255.255.0
     #[arg(short = 'm', long)]
     netmask: Option<String>,
+    /// 自动分配虚拟IP的起始地址(2-254)，默认100；例如 --ip-start 100 表示自动分配从网段内第100个地址开始，低位地址留给自带虚拟IP的设备
+    #[arg(long, default_value_t = 100)]
+    ip_start: u8,
     ///开启指纹校验，开启后只会转发指纹正确的客户端数据包，增强安全性，这会损失一部分性能
     #[arg(short, long, default_value_t = false)]
     finger: bool,
@@ -69,10 +72,11 @@ pub struct StartArgs {
 #[derive(Clone)]
 pub struct ConfigInfo {
     pub port: u16,
-    pub white_token: Option<HashSet<String>>,
     pub gateway: Ipv4Addr,
     pub broadcast: Ipv4Addr,
     pub netmask: Ipv4Addr,
+    /// 自动分配虚拟IP的起始偏移(网段内第几个地址)，0 或 1 表示从网段最小可用地址开始
+    pub ip_start: u8,
     pub check_finger: bool,
     #[cfg(feature = "web")]
     pub username: String,
@@ -85,10 +89,10 @@ impl Debug for ConfigInfo {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfigInfo")
             .field("port", &self.port)
-            .field("white_token", &self.white_token)
             .field("gateway", &self.gateway)
             .field("broadcast", &self.broadcast)
             .field("netmask", &self.netmask)
+            .field("ip_start", &self.ip_start)
             .field("check_finger", &self.check_finger)
             .field(
                 "wg_secret_key",
@@ -192,10 +196,12 @@ async fn main() {
         web_port
     };
 
-    let white_token = args
-        .white_token
-        .map(|white_token| HashSet::from_iter(white_token.into_iter()));
-    println!("token白名单: {:?}", white_token);
+    // token 白名单由 TokenStore 统一管理：文件不存在时用命令行 --white-token 初始化，
+    // 之后一律以网页上的设置为准（网页上的每次保存都会立即落盘生效）
+    TokenStore::init_from_args_if_absent(
+        &root_path.join("white_tokens.yaml"),
+        args.white_token.clone(),
+    );
     let gateway = if let Some(gateway) = args.gateway {
         match gateway.parse::<Ipv4Addr>() {
             Ok(ip) => ip,
@@ -257,6 +263,7 @@ async fn main() {
 
     let broadcast = (!u32::from_be_bytes(netmask.octets())) | u32::from_be_bytes(gateway.octets());
     let broadcast = Ipv4Addr::from(broadcast);
+    let ip_start = args.ip_start;
     let check_finger = args.finger;
     if check_finger {
         println!("转发校验数据指纹，客户端必须增加--finger参数");
@@ -279,10 +286,10 @@ async fn main() {
     let wg_public_key = boringtun::x25519::PublicKey::from(&wg_secret_key);
     let config = ConfigInfo {
         port,
-        white_token,
         gateway,
         broadcast,
         netmask,
+        ip_start,
         check_finger,
         #[cfg(feature = "web")]
         username: args.username.unwrap_or_else(|| "admin".into()),

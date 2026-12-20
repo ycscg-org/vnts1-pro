@@ -7,6 +7,9 @@ use std::time::Duration;
 use crate::cipher::Aes256GcmCipher;
 use crate::core::entity::{NetworkInfo, WireGuardConfig};
 use crate::core::store::expire_map::ExpireMap;
+use crate::core::store::subnet_store::SubnetStore;
+use crate::core::store::token_limit_store::TokenLimitStore;
+use crate::core::store::token_store::TokenStore;
 
 #[derive(Clone)]
 pub struct AppCache {
@@ -20,6 +23,12 @@ pub struct AppCache {
     pub auth_map: ExpireMap<String, ()>,
     // wg公钥 -> wg配置
     pub wg_group_map: Arc<DashMap<[u8; 32], WireGuardConfig>>,
+    // 子网代理网段的人工设置(启用/停用)，落盘保存
+    pub subnet_store: SubnetStore,
+    // 组网 token 白名单，落盘保存
+    pub token_store: TokenStore,
+    // 组网 token 的在线设备数上限，落盘保存
+    pub token_limit_store: TokenLimitStore,
 }
 
 pub struct VntContext {
@@ -105,6 +114,9 @@ impl AppCache {
             cipher_session: Default::default(),
             auth_map,
             wg_group_map,
+            subnet_store: SubnetStore::new(crate::app_root().join("subnets.yaml")),
+            token_store: TokenStore::new(crate::app_root().join("white_tokens.yaml")),
+            token_limit_store: TokenLimitStore::new(crate::app_root().join("token_limits.yaml")),
         }
     }
 }

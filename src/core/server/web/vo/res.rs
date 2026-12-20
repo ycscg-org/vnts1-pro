@@ -2,6 +2,7 @@ use crate::core::entity::WireGuardConfig;
 use base64::engine::general_purpose;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,8 +47,27 @@ pub struct ClientInfo {
     pub virtual_ip: Ipv4Addr,
     pub status_info: Option<ClientStatusInfo>,
     pub last_join_time: String,
+    // 该设备上报的子网代理网段，可在界面上启用/停用
+    pub out_ips: Vec<SubnetInfo>,
+    // 该设备是否已长期离线(超过 3 天)，其网段已不再下发
+    pub stale: bool,
     // wg配置
     pub wg_config: Option<WireGuardConfigRes>,
+}
+
+/// 客户端上报的子网代理网段
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubnetInfo {
+    /// 网络地址
+    pub network: Ipv4Addr,
+    /// 掩码位数，如 24
+    pub prefix: u8,
+    /// 形如 192.168.1.0/24
+    pub cidr: String,
+    /// 当前是否随设备列表下发给其它客户端
+    pub enabled: bool,
+    /// 是否由管理员手动设置过
+    pub manual: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WireGuardConfigRes {
@@ -141,8 +161,34 @@ pub struct VersionInfo {
     pub broadcast: Ipv4Addr,
     /// token 白名单，None 表示不限制
     pub white_token: Option<Vec<String>>,
+    /// token 在线设备数上限设置
+    pub token_limit: TokenLimitInfo,
     /// 是否开启指纹校验
     pub check_finger: bool,
+}
+
+/// token 白名单设置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhiteTokenInfo {
+    /// 是否启用白名单限制
+    pub enabled: bool,
+    /// 允许组网的 token 列表
+    pub tokens: Vec<String>,
+}
+
+/// token 在线设备数上限设置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenLimitInfo {
+    /// 是否启用数量限制；false 表示不限制任何 token
+    pub enabled: bool,
+    /// 未单独设置的 token 使用的默认上限
+    pub default: u16,
+    /// token -> 上限(1-255)
+    pub tokens: BTreeMap<String, u16>,
+    /// 允许的最小值
+    pub min: u16,
+    /// 允许的最大值
+    pub max: u16,
 }
 
 /// 生成的订阅结果：完整客户端配置 + 可直接拉取的订阅链接

@@ -13,7 +13,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc::Sender;
 
 use crate::cipher::{Aes256GcmCipher, Finger, RsaCipher};
-use crate::core::entity::{ClientInfo, ClientStatusInfo, NetworkInfo, SimpleClientInfo};
+use crate::core::entity::{
+    is_out_ip_stale, ClientInfo, ClientStatusInfo, NetworkInfo, OutIpEntry, SimpleClientInfo,
+};
 use crate::core::store::cache::{AppCache, LinkVntContext, VntContext};
 use crate::error::*;
 use crate::proto::message;
@@ -367,15 +369,14 @@ impl ServerPacketHandler {
         let group_id = request.token.clone();
         let gateway = config.gateway;
         let netmask = config.netmask;
-        if let Some(white_token) = &config.white_token {
-            if !white_token.contains(&group_id) {
-                log::info!(
-                    "token不在白名单，white_token={:?}，group_id={:?}",
-                    white_token,
-                    group_id
-                );
-                Err(Error::TokenError)?
-            }
+        // token 白名单以运行时设置为准：管理员在网页上增删后立即生效
+        if !self.cache.token_store.allowed(&group_id) {
+            log::info!(
+                "token不在白名单，white_token={:?}，group_id={:?}",
+                self.cache.token_store.active(),
+                group_id
+            );
+            Err(Error::TokenError)?
         }
         let mut response = RegistrationResponse::new();
         //公网地址
@@ -398,6 +399,7 @@ impl ServerPacketHandler {
             virtual_ip: request.virtual_ip.into(),
             gateway,
             netmask,
+            ip_start: config.ip_start,
             allow_ip_change: request.allow_ip_change,
             device_id: request.device_id,
             version: request.version,
@@ -638,6 +640,8 @@ pub struct RegisterClientRequest {
     pub virtual_ip: Ipv4Addr,
     pub gateway: Ipv4Addr,
     pub netmask: Ipv4Addr,
+    // 自动分配虚拟IP的起始偏移(网段内第几个地址)，0 或 1 表示从网段最小可用地址开始
+    pub ip_start: u8,
 
     // 允许分配不一样的ip
     pub allow_ip_change: bool,
@@ -685,9 +689,10 @@ pub async fn generate_ip(
     let device_id = register_request.device_id;
     let allow_ip_change = register_request.allow_ip_change;
     let group_id = register_request.group_id;
+    let ip_start = register_request.ip_start;
     let v = cache
         .virtual_network
-        .optionally_get_with(group_id, || {
+        .optionally_get_with(group_id.clone(), || {
             (
                 Duration::from_secs(7 * 24 * 3600),
                 Arc::new(parking_lot::const_rwlock(NetworkInfo::new(
@@ -696,13 +701,40 @@ pub async fn generate_ip(
             )
         })
         .await;
-    // 可分配的ip段
-    let ip_range = network + 1..gateway | (!netmask);
+    // 网段内可用地址范围(不含网关与广播)：用于校验自带虚拟IP是否落在网段内
+    let all_range = network.saturating_add(1)..gateway | (!netmask);
+    // 自动分配的地址范围：从 ip_start 指定的偏移开始，默认从网段内第 100 个地址起，
+    // 低位地址(如 1-99)留给注册时自带虚拟IP的设备；偏移非法时回退为网段最小可用地址
+    let auto_begin = network.saturating_add(ip_start as u32);
+    let auto_range_begin = if auto_begin > network && auto_begin < (gateway | (!netmask)) {
+        auto_begin
+    } else {
+        network.saturating_add(1)
+    };
+    let ip_range = auto_range_begin..gateway | (!netmask);
     let timestamp = Local::now().timestamp();
     let mut lock = v.write();
+    // token 在线设备数上限：达到上限后拒绝新设备注册；已在线的设备重连不占新名额
+    let limit = cache.token_limit_store.limit_for(&group_id);
+    if limit > 0 {
+        let online_others = lock
+            .clients
+            .values()
+            .filter(|c| c.online && c.device_id != device_id)
+            .count();
+        if online_others >= limit as usize {
+            log::warn!(
+                "token在线设备数已达上限({}),拒绝注册: group_id={:?}, device_id={:?}",
+                limit,
+                group_id,
+                device_id
+            );
+            Err(Error::AddressExhausted)?
+        }
+    }
     let mut insert = true;
     if virtual_ip != 0 {
-        if gateway == virtual_ip || !ip_range.contains(&virtual_ip) {
+        if gateway == virtual_ip || !all_range.contains(&virtual_ip) {
             Err(Error::InvalidIp)?
         }
         //指定了ip
@@ -750,20 +782,36 @@ pub async fn generate_ip(
         log::error!("地址使用完:{:?}", lock);
         Err(Error::AddressExhausted)?
     }
-    // 子网代理网段：调用方已按掩码规范化（见 parse_out_ips），这里直接用于与其它设备查重
+    // 子网代理网段：调用方已按掩码规范化（见 parse_out_ips），这里登记并决定是否下发
+    // 每条网段带两个状态：enabled(是否下发) 与 manual(是否人工设置过)
+    //   人工设置过的(manual=true)沿用落盘状态，不按规则重算；
+    //   未人工设置的，本设备上报时若同组已有其它设备启用同一网段，则本条停用
     let reported: Vec<(u32, u32)> = register_request.out_ips.clone();
-    let mut accepted: Vec<(u32, u32)> = Vec::new();
+    let mut entries: Vec<OutIpEntry> = Vec::new();
     let mut ignored: Vec<(u32, u32)> = Vec::new();
-    for (network, mask) in reported {
+    for (network, mask) in reported.iter().copied() {
+        // 1) 人工设置优先：启用/停用都由管理员决定
+        if let Some(enabled) = cache.subnet_store.get(&group_id, virtual_ip, network, mask) {
+            entries.push(OutIpEntry::new(network, mask, enabled, true));
+            if !enabled {
+                ignored.push((network, mask));
+            }
+            continue;
+        }
+        // 2) 自动判定：同组其它设备已启用同一网段视为冲突，后报者停用
         let mut conflict = false;
         for (ip, other) in lock.clients.iter() {
             if *ip == virtual_ip || other.device_id.as_str() == device_id.as_str() {
                 continue;
             }
+            // 长期离线设备的上报网段视同已释放，不再占用网段
+            if is_out_ip_stale(other) {
+                continue;
+            }
             if other
                 .out_ips
                 .iter()
-                .any(|&(n, m)| m == mask && (n & mask) == network)
+                .any(|e| e.enabled && e.mask == mask && (e.network & mask) == network)
             {
                 conflict = true;
                 break;
@@ -771,17 +819,31 @@ pub async fn generate_ip(
         }
         if conflict {
             log::warn!(
-                "子网代理网段重复,已忽略:{} device_id={:?}",
+                "子网代理网段与其它设备重复,已停用不下发:{} device_id={:?}",
                 Ipv4Addr::from(network),
                 device_id
             );
+            entries.push(OutIpEntry::new(network, mask, false, false));
             ignored.push((network, mask));
         } else {
-            accepted.push((network, mask));
+            entries.push(OutIpEntry::new(network, mask, true, false));
+        }
+    }
+    // 该设备此前人工设置过、但本次未再上报的网段，记录一并清理
+    for rec in cache.subnet_store.list_device(&group_id, virtual_ip) {
+        if !reported.iter().any(|&(n, m)| n == rec.network && m == rec.mask) {
+            cache
+                .subnet_store
+                .remove(&group_id, virtual_ip, rec.network, rec.mask);
         }
     }
     // 便于排查子网代理：把本次登记结果打到日志里，一眼看出服务端是否收到了设备上报的网段
-    if !accepted.is_empty() || !ignored.is_empty() {
+    if !entries.is_empty() {
+        let enabled_list: Vec<(u32, u32)> = entries
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| (e.network, e.mask))
+            .collect();
         fn fmt_list(list: &[(u32, u32)]) -> String {
             list.iter()
                 .map(|&(n, m)| format!("{}/{}", Ipv4Addr::from(n), m.count_ones()))
@@ -789,9 +851,9 @@ pub async fn generate_ip(
                 .join(",")
         }
         log::info!(
-            "子网代理网段登记 device_id={:?} 接受=[{}] 忽略=[{}]",
+            "子网代理网段登记 device_id={:?} 下发=[{}] 停用=[{}]",
             device_id,
-            fmt_list(&accepted),
+            fmt_list(&enabled_list),
             fmt_list(&ignored)
         );
     }
@@ -818,7 +880,7 @@ pub async fn generate_ip(
     info.tcp_sender = register_request.tcp_sender;
     info.last_join_time = Local::now();
     info.timestamp = timestamp;
-    info.out_ips = accepted;
+    info.out_ips = entries;
     lock.epoch += 1;
     let response = RegisterClientResponse {
         timestamp,
@@ -870,10 +932,12 @@ impl From<SimpleClientInfo> for message::DeviceInfo {
             dev.client_secret_hash = value.client_secret_hash;
         }
         dev.wireguard = value.wireguard;
+        // 只下发处于启用状态的网段，被停用的不下发
         dev.out_ips = value
             .out_ips
             .into_iter()
-            .map(|(network, mask)| subnet_of(network, mask))
+            .filter(|e| e.enabled)
+            .map(|e| subnet_of(e.network, e.mask))
             .collect();
         dev
     }

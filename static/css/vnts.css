@@ -599,3 +599,64 @@ fieldset legend {
         grid-template-columns: 1fr;
     }
 }
+
+/* token 白名单 */
+.switch-line {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    margin: 12px 0 10px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-height: 32px;
+    padding: 7px 8px;
+    border: 1px dashed var(--line);
+    border-radius: 8px;
+    background: #fafbfd;
+}
+
+.chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--text);
+    font-size: 12px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.chip.blue {
+    border-color: #c7d9fb;
+    background: #eef4ff;
+    color: var(--brand-dark);
+}
+
+.chip.on,
+.chip:disabled {
+    opacity: .55;
+    cursor: default;
+}
+
+.chip-x {
+    border: none;
+    background: none;
+    color: inherit;
+    font-size: 13px;
+    line-height: 1;
+    padding: 0 0 0 2px;
+    cursor: pointer;
+}

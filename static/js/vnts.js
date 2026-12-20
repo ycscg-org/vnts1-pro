@@ -1,4 +1,4 @@
-/* VNT 服务端管理后台逻辑：token 标签 + 设备列表 + 服务端版本 + 订阅生成 */
+/* VNT 服务端管理后台逻辑：token 标签 + 设备列表 + 服务端版本 + token 白名单 */
 (function () {
     'use strict';
 
@@ -10,7 +10,9 @@
         info: null,
         auto: true,
         timer: null,
-        filter: ''
+        filter: '',
+        white: { enabled: false, tokens: [] },
+        limit: { enabled: true, default: 100, min: 1, max: 255, tokens: {} }
     };
 
     function $(id) {
@@ -112,7 +114,8 @@
                 ['子网掩码', v.netmask],
                 ['广播地址', v.broadcast],
                 ['指纹校验', v.check_finger ? '已开启' : '未开启'],
-                ['token 白名单', v.white_token && v.white_token.length ? v.white_token.join('、') : '未限制']
+                ['token 白名单', v.white_token && v.white_token.length ? v.white_token.join('、') : '未限制'],
+                ['在线设备数上限', v.token_limit ? (v.token_limit.enabled ? ('启用，默认 ' + v.token_limit.default + '（' + v.token_limit.min + '-' + v.token_limit.max + '）') : '未限制') : '未限制']
             ];
             var table = el('table');
             var tbody = el('tbody');
@@ -287,7 +290,7 @@
         if (!clients.length) {
             var tr = el('tr');
             var td = el('td', 'muted', '该组网下暂无设备记录。若客户端已在运行却看不到记录，说明客户端尚未在服务端完成注册。');
-            td.colSpan = 10;
+            td.colSpan = 11;
             tr.appendChild(td);
             tbody.appendChild(tr);
             return;
@@ -331,6 +334,27 @@
                 statTd.className = 'muted';
             }
 
+            var subTd = el('td');
+            var subs = d.out_ips || [];
+            if (!subs.length) {
+                subTd.textContent = '-';
+                subTd.className = 'muted';
+            } else {
+                subs.forEach(function (sub) {
+                    var chip = el('button', 'mini-btn' + (sub.enabled ? ' blue' : ''), sub.cidr);
+                    chip.style.marginRight = '4px';
+                    chip.title = (sub.enabled ? '已下发给其它设备，点击停用' : '已停用，点击启用') +
+                        (sub.manual ? '（人工设置）' : '（自动判定）');
+                    if (d.stale) {
+                        chip.title += '；该设备已长期离线，网段不再下发';
+                    }
+                    chip.onclick = function () {
+                        switchSubnet(d, sub, false);
+                    };
+                    subTd.appendChild(chip);
+                });
+            }
+
             var timeTd = el('td', 'mono', fmtTime(d.last_join_time));
 
             var actTd = el('td');
@@ -350,11 +374,35 @@
             actions.appendChild(delBtn);
             actTd.appendChild(actions);
 
-            [ipTd, nameTd, idTd, verTd, statusTd, addrTd, encTd, statTd, timeTd, actTd].forEach(function (td) {
+            [ipTd, nameTd, idTd, verTd, statusTd, addrTd, encTd, statTd, subTd, timeTd, actTd].forEach(function (td) {
                 tr.appendChild(td);
             });
             tbody.appendChild(tr);
         });
+    }
+
+    function switchSubnet(d, sub, force) {
+        post('api/subnet_switch', {
+            group: state.current,
+            virtual_ip: d.virtual_ip,
+            network: sub.network,
+            prefix: sub.prefix,
+            enabled: !sub.enabled,
+            force: !!force
+        }).then(function (res) {
+            if (res && res.code === 200) {
+                return loadGroupInfo();
+            }
+            var msg = res && res.message ? String(res.message)
+                : (res && res.data ? String(res.data) : '操作失败');
+            if (!force && msg.indexOf('正在被设备') > -1) {
+                if (window.confirm(msg + '\n\n确认继续？确认后该网段将从原设备移出。')) {
+                    switchSubnet(d, sub, true);
+                }
+                return;
+            }
+            window.alert(msg);
+        }).catch(function () { });
     }
 
     function removeDevice(d) {
@@ -390,86 +438,191 @@
         openModal('wgModal');
     }
 
-    /* ---------------- 订阅配置生成 ---------------- */
+    /* ---------------- token 白名单 ---------------- */
 
-    function lines(id) {
-        var v = $(id).value || '';
-        return v.split('\n').map(function (s) {
-            return s.trim();
-        }).filter(function (s) {
-            return s.length > 0;
+    function openWhiteModal() {
+        $('whiteAlert').className = 'alert';
+        post('api/white_token', {}).then(function (res) {
+            if (res && res.code === 200 && res.data) {
+                state.white = {
+                    enabled: !!res.data.enabled,
+                    tokens: (res.data.tokens || []).slice()
+                };
+            } else {
+                state.white = { enabled: false, tokens: [] };
+            }
+            renderWhite();
+            openModal('whiteModal');
+        }).catch(function () {
+            state.white = { enabled: false, tokens: [] };
+            renderWhite();
+            openModal('whiteModal');
         });
     }
 
-    function one(id) {
-        var v = ($(id).value || '').trim();
-        return v.length ? v : null;
-    }
+    function renderWhite() {
+        $('whiteEnable').checked = state.white.enabled;
 
-    function num(id) {
-        var v = one(id);
-        if (v === null) {
-            return null;
+        var list = $('whiteList');
+        list.innerHTML = '';
+        if (!state.white.tokens.length) {
+            list.appendChild(el('span', 'muted', '白名单为空'));
         }
-        var n = parseInt(v, 10);
-        return isNaN(n) ? null : n;
-    }
+        state.white.tokens.forEach(function (t) {
+            var chip = el('span', 'chip blue', t);
+            var x = el('button', 'chip-x', '×');
+            x.title = '从白名单移除';
+            x.onclick = function () {
+                state.white.tokens = state.white.tokens.filter(function (v) {
+                    return v !== t;
+                });
+                renderWhite();
+            };
+            chip.appendChild(x);
+            list.appendChild(chip);
+        });
 
-    function openSubModal() {
-        $('subAlert').className = 'alert';
-        $('subResult').className = 'result-block';
-        if (state.current) {
-            $('subToken').value = state.current;
+        var groups = $('whiteGroups');
+        groups.innerHTML = '';
+        if (!state.groups.length) {
+            groups.appendChild(el('span', 'muted', '暂无组网 token'));
         }
-        openModal('subModal');
+        state.groups.forEach(function (t) {
+            var inList = state.white.tokens.indexOf(t) > -1;
+            var chip = el('button', 'chip' + (inList ? ' on' : ''), t);
+            chip.title = inList ? '已在白名单中' : '点击加入白名单';
+            if (inList) {
+                chip.disabled = true;
+            } else {
+                chip.onclick = function () {
+                    state.white.tokens.push(t);
+                    renderWhite();
+                };
+            }
+            groups.appendChild(chip);
+        });
     }
 
-    function genSubscription() {
-        var token = ($('subToken').value || '').trim();
-        $('subAlert').className = 'alert';
-        if (!token) {
-            $('subAlert').textContent = '组网 token 不能为空';
-            $('subAlert').className = 'alert show';
+    function addWhite() {
+        var v = ($('whiteInput').value || '').trim();
+        if (!v) {
             return;
         }
-        var body = {
-            token: token,
-            device_id: one('subDeviceId'),
-            name: one('subName'),
-            server_address: lines('subServer'),
-            stun_server: lines('subStun'),
-            dns: lines('subDns'),
-            in_ips: lines('subIn'),
-            out_ips: lines('subOut'),
-            auto_subnet: $('subAutoSubnet').checked,
-            password: one('subPassword'),
-            mtu: num('subMtu'),
-            ip: one('subIp'),
-            use_channel: one('subChannel'),
-            punch_model: one('subPunch'),
-            cipher_model: one('subCipher')
-        };
-        if ($('subTcp').checked) {
-            body.tcp = true;
+        if (state.white.tokens.indexOf(v) === -1) {
+            state.white.tokens.push(v);
         }
-        if ($('subServerEncrypt').checked) {
-            body.server_encrypt = true;
-        }
-        if ($('subFinger').checked) {
-            body.finger = true;
-        }
-        post('api/subscription', body).then(function (res) {
-            if (res && res.code === 200 && res.data) {
-                $('subUrl').value = res.data.url;
-                $('subConfig').value = res.data.config;
-                $('subResult').className = 'result-block show';
+        $('whiteInput').value = '';
+        renderWhite();
+    }
+
+    function saveWhite() {
+        $('whiteAlert').className = 'alert';
+        state.white.enabled = $('whiteEnable').checked;
+        post('api/white_token_save', {
+            enabled: state.white.enabled,
+            tokens: state.white.tokens
+        }).then(function (res) {
+            if (res && res.code === 200) {
+                closeModal('whiteModal');
             } else {
-                $('subAlert').textContent = '生成失败：' + ((res && res.message) ? res.message : '未知错误');
-                $('subAlert').className = 'alert show';
+                $('whiteAlert').textContent = '保存失败：' + ((res && res.message) ? res.message : '未知错误');
+                $('whiteAlert').className = 'alert show';
             }
         }).catch(function () {
-            $('subAlert').textContent = '请求服务端失败';
-            $('subAlert').className = 'alert show';
+            $('whiteAlert').textContent = '请求服务端失败';
+            $('whiteAlert').className = 'alert show';
+        });
+    }
+
+    /* ---------------- token 在线设备数上限 ---------------- */
+
+    function openLimitModal() {
+        $('limitAlert').className = 'alert';
+        post('api/token_limit', {}).then(function (res) {
+            if (res && res.code === 200 && res.data) {
+                state.limit = {
+                    enabled: !!res.data.enabled,
+                    default: res.data.default || 100,
+                    min: res.data.min || 1,
+                    max: res.data.max || 255,
+                    tokens: res.data.tokens || {}
+                };
+            } else {
+                state.limit = { enabled: true, default: 100, min: 1, max: 255, tokens: {} };
+            }
+            renderLimit();
+            openModal('limitModal');
+        }).catch(function () {
+            state.limit = { enabled: true, default: 100, min: 1, max: 255, tokens: {} };
+            renderLimit();
+            openModal('limitModal');
+        });
+    }
+
+    function renderLimit() {
+        $('limitEnable').checked = state.limit.enabled;
+        $('limitDefault').value = state.limit.default;
+
+        var box = $('limitTokens');
+        box.innerHTML = '';
+        if (!state.groups.length) {
+            box.appendChild(el('span', 'muted', '暂无组网 token'));
+            return;
+        }
+        state.groups.forEach(function (t) {
+            var row = el('div');
+            row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:6px 0';
+            var name = el('span', null, t);
+            name.style.cssText = 'flex:1;word-break:break-all';
+            row.appendChild(name);
+
+            var input = document.createElement('input');
+            input.type = 'number';
+            input.style.width = '90px';
+            input.min = String(state.limit.min);
+            input.max = String(state.limit.max);
+            input.placeholder = '默认';
+            if (state.limit.tokens[t]) {
+                input.value = state.limit.tokens[t];
+            }
+            input.onchange = function () {
+                var v = parseInt(this.value, 10);
+                if (!v || v < state.limit.min || v > state.limit.max) {
+                    delete state.limit.tokens[t];
+                    this.value = '';
+                } else {
+                    state.limit.tokens[t] = v;
+                }
+            };
+            row.appendChild(input);
+            box.appendChild(row);
+        });
+    }
+
+    function saveLimit() {
+        $('limitAlert').className = 'alert';
+        state.limit.enabled = $('limitEnable').checked;
+        var def = parseInt($('limitDefault').value, 10);
+        if (!def || def < state.limit.min || def > state.limit.max) {
+            $('limitAlert').textContent = '默认上限需要填写 ' + state.limit.min + '-' + state.limit.max + ' 之间的整数';
+            $('limitAlert').className = 'alert show';
+            return;
+        }
+        state.limit.default = def;
+        post('api/token_limit_save', {
+            enabled: state.limit.enabled,
+            default: state.limit.default,
+            tokens: state.limit.tokens
+        }).then(function (res) {
+            if (res && res.code === 200) {
+                closeModal('limitModal');
+            } else {
+                $('limitAlert').textContent = '保存失败：' + ((res && res.message) ? res.message : '未知错误');
+                $('limitAlert').className = 'alert show';
+            }
+        }).catch(function () {
+            $('limitAlert').textContent = '请求服务端失败';
+            $('limitAlert').className = 'alert show';
         });
     }
 
@@ -549,17 +702,19 @@
             refreshAll();
         };
         $('btnSys').onclick = showSysInfo;
-        $('btnSub').onclick = openSubModal;
+        $('btnWhite').onclick = openWhiteModal;
         $('btnLogout').onclick = requireLogin;
         $('autoRefresh').onchange = function () {
             state.auto = this.checked;
         };
-        $('subConfirm').onclick = genSubscription;
-        $('subCopy').onclick = function () {
-            copyText($('subUrl').value, this);
-        };
-        $('cfgCopy').onclick = function () {
-            copyText($('subConfig').value, this);
+        $('btnLimit').onclick = openLimitModal;
+        $('limitSave').onclick = saveLimit;
+        $('whiteAdd').onclick = addWhite;
+        $('whiteSave').onclick = saveWhite;
+        $('whiteInput').onkeydown = function (e) {
+            if (e.key === 'Enter' || e.keyCode === 13) {
+                addWhite();
+            }
         };
         $('wgCopy').onclick = function () {
             copyText($('wgText').value, this);

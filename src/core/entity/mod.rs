@@ -45,6 +45,48 @@ impl NetworkInfo {
     }
 }
 
+/// 客户端上报的子网代理网段条目（带下发状态）
+#[derive(Clone, Debug)]
+pub struct OutIpEntry {
+    /// 网络地址(已按掩码对齐)
+    pub network: u32,
+    /// 掩码
+    pub mask: u32,
+    /// 是否随设备列表下发给其它客户端；false 表示被停用
+    pub enabled: bool,
+    /// 是否由管理员手动设置过；true 时注册不再按规则重算
+    pub manual: bool,
+}
+
+impl OutIpEntry {
+    pub fn new(network: u32, mask: u32, enabled: bool, manual: bool) -> Self {
+        Self {
+            network,
+            mask,
+            enabled,
+            manual,
+        }
+    }
+    /// 形如 192.168.1.0/24，用于界面与日志
+    pub fn cidr(&self) -> String {
+        format!("{}/{}", Ipv4Addr::from(self.network), self.mask.count_ones())
+    }
+}
+
+impl From<(u32, u32)> for OutIpEntry {
+    fn from(value: (u32, u32)) -> Self {
+        Self::new(value.0, value.1, true, false)
+    }
+}
+
+/// 设备离线超过该秒数后，其上报的子网网段不再下发给其它设备（3 天）
+pub const OUT_IP_STALE_SECS: i64 = 3 * 24 * 60 * 60;
+
+/// 设备是否已长期离线（超过 OUT_IP_STALE_SECS 未上线）
+pub fn is_out_ip_stale(info: &ClientInfo) -> bool {
+    (Local::now() - info.last_join_time).num_seconds() > OUT_IP_STALE_SECS
+}
+
 /// 客户端信息
 #[derive(Debug)]
 pub struct ClientInfo {
@@ -74,8 +116,8 @@ pub struct ClientInfo {
     pub client_status: Option<ClientStatusInfo>,
     pub last_join_time: DateTime<Local>,
     pub timestamp: i64,
-    // 该客户端上报的子网代理网段 (network, mask)
-    pub out_ips: Vec<(u32, u32)>,
+    // 该客户端上报的子网代理网段(带下发状态)
+    pub out_ips: Vec<OutIpEntry>,
 }
 /// 客户端简要信息
 #[derive(Debug)]
@@ -96,8 +138,8 @@ pub struct SimpleClientInfo {
     pub online: bool,
     // 是wg客户端
     pub wireguard: bool,
-    // 该客户端上报的子网代理网段 (network, mask)
-    pub out_ips: Vec<(u32, u32)>,
+    // 该客户端上报的子网代理网段(带下发状态)
+    pub out_ips: Vec<OutIpEntry>,
 }
 impl From<&ClientInfo> for SimpleClientInfo {
     fn from(value: &ClientInfo) -> Self {
@@ -114,7 +156,12 @@ impl From<&ClientInfo> for SimpleClientInfo {
             server_secret: value.server_secret,
             online: value.online,
             wireguard: value.wireguard.is_some(),
-            out_ips: value.out_ips.clone(),
+            // 长期离线的设备，其上报网段不再下发给其它客户端
+            out_ips: if is_out_ip_stale(value) {
+                vec![]
+            } else {
+                value.out_ips.clone()
+            },
         }
     }
 }

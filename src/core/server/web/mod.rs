@@ -12,7 +12,8 @@ use base64::Engine;
 
 use crate::core::server::web::service::VntsWebService;
 use crate::core::server::web::vo::req::{
-    CreateWGData, LoginData, RemoveClientReq, SubscriptionReq,
+    CreateWGData, LoginData, RemoveClientReq, SubnetSwitchReq, SubscriptionReq, TokenLimitSaveReq,
+    WhiteTokenSaveReq,
 };
 
 use crate::core::server::web::vo::ResponseMessage;
@@ -86,6 +87,51 @@ async fn group_info(
     } else {
         HttpResponse::Ok().json(ResponseMessage::fail("no group found".into()))
     }
+}
+
+/// 启用/停用某台设备上报的子网代理网段（需要登录）
+#[post("/api/subnet_switch")]
+async fn subnet_switch(
+    _req: HttpRequest,
+    service: Data<VntsWebService>,
+    data: web::Json<SubnetSwitchReq>,
+) -> HttpResponse {
+    match service.subnet_switch(data.0) {
+        Ok(()) => HttpResponse::Ok().json(ResponseMessage::success("success")),
+        Err(e) => HttpResponse::Ok().json(ResponseMessage::fail(e)),
+    }
+}
+
+/// 读取 token 白名单（需要登录）
+#[post("/api/white_token")]
+async fn white_token(_req: HttpRequest, service: Data<VntsWebService>) -> HttpResponse {
+    HttpResponse::Ok().json(ResponseMessage::success(service.white_token()))
+}
+
+/// 保存 token 白名单（需要登录，落盘保存并立即生效）
+#[post("/api/white_token_save")]
+async fn white_token_save(
+    _req: HttpRequest,
+    service: Data<VntsWebService>,
+    data: web::Json<WhiteTokenSaveReq>,
+) -> HttpResponse {
+    HttpResponse::Ok().json(ResponseMessage::success(service.white_token_save(data.0)))
+}
+
+/// 读取 token 在线设备数上限（需要登录）
+#[post("/api/token_limit")]
+async fn token_limit(_req: HttpRequest, service: Data<VntsWebService>) -> HttpResponse {
+    HttpResponse::Ok().json(ResponseMessage::success(service.token_limit()))
+}
+
+/// 保存 token 在线设备数上限（需要登录，落盘保存并立即生效）
+#[post("/api/token_limit_save")]
+async fn token_limit_save(
+    _req: HttpRequest,
+    service: Data<VntsWebService>,
+    data: web::Json<TokenLimitSaveReq>,
+) -> HttpResponse {
+    HttpResponse::Ok().json(ResponseMessage::success(service.token_limit_save(data.0)))
 }
 
 /// 生成订阅配置：返回完整客户端配置和可直接拉取的订阅链接（需要登录）
@@ -163,6 +209,11 @@ pub async fn start(
             .service(create_wg_config)
             .service(group_list)
             .service(group_info)
+            .service(subnet_switch)
+            .service(white_token)
+            .service(white_token_save)
+            .service(token_limit)
+            .service(token_limit_save)
             .service(subscription)
             .service(subscription_link)
             .service(ResourceFiles::new("/", generated))
