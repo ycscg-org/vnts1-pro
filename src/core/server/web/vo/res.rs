@@ -167,13 +167,90 @@ pub struct VersionInfo {
     pub check_finger: bool,
 }
 
-/// token 白名单设置
+/// token 管理中的单条记录
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhiteTokenItem {
+    /// 组网 token
+    pub token: String,
+    /// 有效期(天)；0 表示永久有效
+    pub valid_days: u16,
+    /// 启用日期(YYYY-MM-DD)：首次注册成功当天由服务端写入，为空表示尚未启用
+    pub activate_date: Option<String>,
+    /// 到期日(YYYY-MM-DD)：永久有效或尚未启用时为 null
+    pub expire_date: Option<String>,
+    /// 是否已过期
+    pub expired: bool,
+    /// 是否允许中继；关闭后只是不再代为转发客户端间的数据流量，注册与组网信息照常提供
+    pub relay: bool,
+    /// 该 token 自己的在线设备数量限制；null 表示未单独设置(按缺省值 255)
+    pub max_online: Option<u16>,
+}
+
+/// token 管理设置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhiteTokenInfo {
     /// 是否启用白名单限制
     pub enabled: bool,
-    /// 允许组网的 token 列表
-    pub tokens: Vec<String>,
+    /// token 列表
+    pub tokens: Vec<WhiteTokenItem>,
+    /// 是否启用在线设备数限制
+    pub limit_enabled: bool,
+    /// 系统级单 token 在线设备数上限：作用于所有 token
+    pub limit_system: u16,
+    /// 单条上限允许的最小值
+    pub limit_min: u16,
+    /// 单条上限允许的最大值
+    pub limit_max: u16,
+}
+
+/// 批量导入 / 恢复的结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhiteTokenImportInfo {
+    /// 新增的 token 数（导入）/ 备份里原本不在列表的 token 数（恢复）
+    pub imported: usize,
+    /// 覆盖更新的 token 数：导入恒为 0（导入不改动已有 token）；
+    /// 恢复时为原本已在列表、被备份数据覆盖的 token 数
+    pub updated: usize,
+    /// 解析时被跳过的条目数
+    pub skipped: usize,
+    /// 操作后的 token 总数
+    pub total: usize,
+    /// 操作后的完整设置
+    pub tokens: WhiteTokenInfo,
+}
+
+/// 导出 token 备份的结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhiteTokenExportInfo {
+    /// 备份文件内容（YAML，可直接保存成文件）
+    pub content: String,
+    /// 建议的文件名
+    pub filename: String,
+    /// 当前白名单总开关（备份内容里同样记着，但恢复时以现场开关为准）
+    pub enabled: bool,
+    /// 导出的 token 条数
+    pub total: usize,
+}
+
+/// 清理组网 token 活动状态的结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhiteTokenDeleteInfo {
+    /// 被清理活动状态的组网 token
+    pub token: String,
+    /// 本次是否要求同步删除白名单记录（请求里的 sync_white）
+    pub sync_white: bool,
+    /// 是否确实从白名单列表中删掉了记录（仅 sync_white 且原本在列表时为 true）
+    pub removed_record: bool,
+    /// 该 token 操作后是否仍在白名单列表中
+    pub in_white: bool,
+    /// 被断开的在线设备数
+    pub kicked: usize,
+    /// 该组网原来的设备记录数（含已离线），即被释放的已分配虚拟 IP 数
+    pub devices: usize,
+    /// 当前白名单总开关：启用且该 token 已不在列表时，设备无法再注册
+    pub enabled: bool,
+    /// 操作后的白名单设置
+    pub tokens: WhiteTokenInfo,
 }
 
 /// token 在线设备数上限设置
@@ -181,7 +258,7 @@ pub struct WhiteTokenInfo {
 pub struct TokenLimitInfo {
     /// 是否启用数量限制；false 表示不限制任何 token
     pub enabled: bool,
-    /// 未单独设置的 token 使用的默认上限
+    /// 系统级单 token 在线设备数上限
     pub default: u16,
     /// token -> 上限(1-255)
     pub tokens: BTreeMap<String, u16>,

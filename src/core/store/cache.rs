@@ -8,7 +8,7 @@ use crate::cipher::Aes256GcmCipher;
 use crate::core::entity::{NetworkInfo, WireGuardConfig};
 use crate::core::store::expire_map::ExpireMap;
 use crate::core::store::subnet_store::SubnetStore;
-use crate::core::store::token_limit_store::TokenLimitStore;
+use crate::core::store::token_limit_store::{TokenLimitStore, LIMIT_DEFAULT, LIMIT_MIN};
 use crate::core::store::token_store::TokenStore;
 
 #[derive(Clone)]
@@ -122,6 +122,38 @@ impl AppCache {
 }
 
 impl AppCache {
+    /// 系统级单 token 在线设备数上限；0 表示不限制
+    ///
+    /// 由总开关与 `token_limits.yaml` 里的系统级上限决定，默认 255，作用于所有 token；
+    /// 设备注册时先按它判断。
+    pub fn system_online_limit(&self) -> u16 {
+        let cfg = self.token_limit_store.get();
+        if !cfg.enabled {
+            return 0;
+        }
+        cfg.default
+    }
+
+    /// 某个 token 自己的在线设备数上限；0 表示不限制
+    ///
+    /// 与系统级上限相互独立、互不影响：记录里设置过就用设置值，没设置按缺省上限
+    /// (LIMIT_DEFAULT=255)；同时兼容读取旧版 `token_limits.yaml` 里的单条设置。
+    /// 总开关(enabled)关闭时返回 0，即不限制任何 token。
+    pub fn token_online_limit(&self, token: &str) -> u16 {
+        let cfg = self.token_limit_store.get();
+        if !cfg.enabled {
+            return 0;
+        }
+        match self
+            .token_store
+            .max_online_of(token)
+            .or_else(|| cfg.tokens.get(token).copied())
+        {
+            Some(v) if v >= LIMIT_MIN => v,
+            _ => LIMIT_DEFAULT,
+        }
+    }
+
     pub async fn insert_cipher_session(&self, key: SocketAddr, value: Aes256GcmCipher) {
         self.cipher_session.insert(key, Arc::new(value));
     }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net;
+use std::sync::Arc;
 
 use actix_web::dev::Service;
 use actix_web::web::Data;
@@ -13,7 +14,7 @@ use base64::Engine;
 use crate::core::server::web::service::VntsWebService;
 use crate::core::server::web::vo::req::{
     CreateWGData, LoginData, RemoveClientReq, SubnetSwitchReq, SubscriptionReq, TokenLimitSaveReq,
-    WhiteTokenSaveReq,
+    WhiteTokenDeleteReq, WhiteTokenImportReq, WhiteTokenRestoreReq, WhiteTokenSaveReq,
 };
 
 use crate::core::server::web::vo::ResponseMessage;
@@ -108,14 +109,66 @@ async fn white_token(_req: HttpRequest, service: Data<VntsWebService>) -> HttpRe
     HttpResponse::Ok().json(ResponseMessage::success(service.white_token()))
 }
 
-/// 保存 token 白名单（需要登录，落盘保存并立即生效）
+/// 保存 token 管理设置（需要登录）：一次保存白名单、有效期、中继与设备数量限制，
+/// 落盘保存并立即生效。系统级单 token 上限与各 token 自己的上限各自校验，互不联动
 #[post("/api/white_token_save")]
 async fn white_token_save(
     _req: HttpRequest,
     service: Data<VntsWebService>,
     data: web::Json<WhiteTokenSaveReq>,
 ) -> HttpResponse {
-    HttpResponse::Ok().json(ResponseMessage::success(service.white_token_save(data.0)))
+    match service.white_token_save(data.0) {
+        Ok(info) => HttpResponse::Ok().json(ResponseMessage::success(info)),
+        Err(e) => HttpResponse::Ok().json(ResponseMessage::fail(e)),
+    }
+}
+
+/// 批量导入 token（YAML/CSV 文本内容，需要登录）：只追加新 token，
+/// 内容里出现已存在的 token 时整份拒绝、不做任何改动
+#[post("/api/white_token_import")]
+async fn white_token_import(
+    _req: HttpRequest,
+    service: Data<VntsWebService>,
+    data: web::Json<WhiteTokenImportReq>,
+) -> HttpResponse {
+    match service.white_token_import(data.0) {
+        Ok(info) => HttpResponse::Ok().json(ResponseMessage::success(info)),
+        Err(e) => HttpResponse::Ok().json(ResponseMessage::fail(e)),
+    }
+}
+
+/// 导出 token 备份（需要登录）：返回整份白名单设置的 YAML 文本
+#[post("/api/white_token_export")]
+async fn white_token_export(_req: HttpRequest, service: Data<VntsWebService>) -> HttpResponse {
+    HttpResponse::Ok().json(ResponseMessage::success(service.white_token_export()))
+}
+
+/// 从备份文件恢复 token 列表（需要登录）：整体覆盖列表，白名单总开关保持不变
+#[post("/api/white_token_restore")]
+async fn white_token_restore(
+    _req: HttpRequest,
+    service: Data<VntsWebService>,
+    data: web::Json<WhiteTokenRestoreReq>,
+) -> HttpResponse {
+    match service.white_token_restore(data.0) {
+        Ok(info) => HttpResponse::Ok().json(ResponseMessage::success(info)),
+        Err(e) => HttpResponse::Ok().json(ResponseMessage::fail(e)),
+    }
+}
+
+/// 删除一个组网 token（需要登录）：从白名单移除该 token（若在列表里），并把使用它的
+/// 在线设备全部踢下线（设备收到断开包后重新握手注册）；白名单启用时列表中已无该 token，
+/// 设备将无法再注册，等于停用并删除这个 token
+#[post("/api/white_token_delete")]
+async fn white_token_delete(
+    _req: HttpRequest,
+    service: Data<VntsWebService>,
+    data: web::Json<WhiteTokenDeleteReq>,
+) -> HttpResponse {
+    match service.white_token_delete(data.0).await {
+        Ok(info) => HttpResponse::Ok().json(ResponseMessage::success(info)),
+        Err(e) => HttpResponse::Ok().json(ResponseMessage::fail(e)),
+    }
 }
 
 /// 读取 token 在线设备数上限（需要登录）
@@ -169,9 +222,10 @@ pub async fn start(
     lst: net::TcpListener,
     cache: AppCache,
     config: ConfigInfo,
+    udp: Arc<tokio::net::UdpSocket>,
 ) -> std::io::Result<()> {
     let web_port = lst.local_addr().map(|addr| addr.port()).unwrap_or(0);
-    let web_service = VntsWebService::new(cache, config, web_port);
+    let web_service = VntsWebService::new(cache, config, web_port, udp);
     HttpServer::new(move || {
         let generated = generate();
         App::new()
@@ -212,6 +266,10 @@ pub async fn start(
             .service(subnet_switch)
             .service(white_token)
             .service(white_token_save)
+            .service(white_token_import)
+            .service(white_token_export)
+            .service(white_token_restore)
+            .service(white_token_delete)
             .service(token_limit)
             .service(token_limit_save)
             .service(subscription)

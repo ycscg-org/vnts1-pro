@@ -97,15 +97,90 @@ pub struct SubscriptionReq {
     pub local_dev: Option<String>,
 }
 
-/// 保存 token 白名单的请求
+/// token 管理中的单条记录（保存时提交）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhiteTokenSaveItem {
+    /// 组网 token
+    pub token: String,
+    /// 有效期(天)；0 表示永久有效，从首次注册当天起算
+    #[serde(default)]
+    pub valid_days: u16,
+    /// 是否允许中继；缺省 true。关闭后只是不再代为转发客户端间的数据流量，
+    /// 注册、拉取设备列表等组网信息照常提供，在线设备不受影响
+    #[serde(default = "default_relay_true")]
+    pub relay: bool,
+    /// 该 token 自己的在线设备数量限制(1-255)；缺省或留空表示 255。
+    /// 与系统级单 token 上限相互独立、互不影响
+    #[serde(default)]
+    pub max_online: Option<u16>,
+}
+
+fn default_relay_true() -> bool {
+    true
+}
+
+/// 保存 token 管理设置的请求
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WhiteTokenSaveReq {
     /// 是否启用白名单限制；false 表示不限制任何 token
     #[serde(default)]
     pub enabled: bool,
-    /// 允许组网的 token 列表
+    /// token 列表：含有效期、中继开关与该 token 自己的设备数量限制
+    /// （启用日期由服务端维护，不在此提交）
     #[serde(default)]
-    pub tokens: Vec<String>,
+    pub tokens: Vec<WhiteTokenSaveItem>,
+    /// 是否启用在线设备数限制；缺省表示不修改
+    #[serde(default)]
+    pub limit_enabled: Option<bool>,
+    /// 系统级单 token 在线设备数上限(1-255)；缺省表示不修改。
+    /// 作用于所有 token，与各 token 自己的上限互不影响
+    #[serde(default)]
+    pub limit_system: Option<u16>,
+}
+
+/// 批量导入 token 的请求（前端读入 YAML/CSV 文件内容后一并提交）
+///
+/// 导入只做「加」：仅把内容里的新 token 追加到现有列表，不修改任何已有 token；
+/// 内容里只要出现已存在的 token，整份导入会被拒绝、不做任何改动。
+/// 导入不改变白名单总开关。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WhiteTokenImportReq {
+    /// 文件内容
+    pub content: String,
+    /// 格式：yaml / csv；留空表示自动识别
+    #[serde(default)]
+    pub format: String,
+}
+
+/// 从备份文件恢复 token 列表的请求
+///
+/// 恢复是「整体覆盖」：用备份文件里的 token 数据替换现有列表，
+/// 但**只恢复列表，白名单总开关保持不变**（备份文件里的开关值会被忽略）。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WhiteTokenRestoreReq {
+    /// 备份文件内容（通常为导出得到的 YAML，也支持 YAML 纯列表 / CSV）
+    pub content: String,
+    /// 格式：yaml / csv；留空表示自动识别
+    #[serde(default)]
+    pub format: String,
+}
+
+/// 清理某个组网 token 活动状态的请求
+///
+/// 默认(`sync_white = false`)只清「活动状态」：把使用该 token 的设备全部踢下线，
+/// 并释放该 token 下所有已分配的虚拟 IP —— 设备随后可重新注册，从而重新分配或
+/// 拿回此前被占用的虚拟 IP（例如某台设备此前占了固定 IP 又下线，新设备就能注册
+/// 该 IP）；白名单里的记录原样保留。
+///
+/// `sync_white = true` 时，在上述清理之外还把该 token 从白名单列表中移除并立即
+/// 写盘；白名单已启用时，重新注册会被拒绝，等于停用并删除了这个 token。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WhiteTokenDeleteReq {
+    /// 要清理活动状态的组网 token
+    pub token: String,
+    /// 是否同步把该 token 从白名单中删除并落盘；缺省 false（只清活动状态）
+    #[serde(default)]
+    pub sync_white: bool,
 }
 
 /// 保存 token 在线设备数上限的请求

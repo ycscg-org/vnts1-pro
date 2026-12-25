@@ -98,6 +98,20 @@ impl SubnetStore {
         }
     }
 
+    /// 删除某个组网 token 的全部人工设置记录，返回删除条数
+    pub fn remove_group(&self, group: &str) -> usize {
+        let removed = {
+            let mut guard = self.data.lock();
+            let before = guard.len();
+            guard.retain(|_, rec| rec.group != group);
+            before - guard.len()
+        };
+        if removed > 0 {
+            self.flush();
+        }
+        removed
+    }
+
     /// 列出某台设备人工设置过的网段
     pub fn list_device(&self, group: &str, virtual_ip: u32) -> Vec<SubnetRecord> {
         self.data

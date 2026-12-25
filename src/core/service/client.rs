@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::cipher::RsaCipher;
 use crate::core::store::cache::{AppCache, LinkVntContext, VntContext};
 use crate::error::*;
-use crate::protocol::NetPacket;
+use crate::protocol::{NetPacket, Protocol};
 use crate::ConfigInfo;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::Sender;
@@ -57,6 +57,14 @@ impl ClientPacketHandler {
         context: &LinkVntContext,
         mut net_packet: NetPacket<B>,
     ) -> Result<()> {
+        // 该 token 关闭中继时：只停止代为转发客户端之间的 IP 数据(IpTurn)；
+        // p2p 打洞协商(OtherTurn)属于组网信息，仍照常转发
+        if net_packet.protocol() == Protocol::IpTurn
+            && !self.cache.token_store.relay_enabled(&context.group)
+        {
+            log::info!("token已关闭中继，丢弃转发数据 group={}", context.group);
+            return Ok(());
+        }
         if net_packet.incr_ttl() > 1 {
             if self.config.check_finger {
                 let finger = crate::cipher::Finger::new(&context.group);

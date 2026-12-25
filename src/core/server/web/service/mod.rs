@@ -12,18 +12,31 @@ use rsa::rand_core::RngCore;
 
 use crate::core::entity::{is_out_ip_stale, WireGuardConfig};
 
+use tokio::net::UdpSocket;
+
+use crate::protocol::body::ENCRYPTION_RESERVED;
+use crate::protocol::{error_packet, NetPacket, Protocol, MAX_TTL};
+
 use crate::core::server::web::vo::req::{
     CreateWGData, CreateWgConfig, LoginData, RemoveClientReq, SubnetSwitchReq, TokenLimitSaveReq,
-    WhiteTokenSaveReq,
+    WhiteTokenDeleteReq, WhiteTokenImportReq, WhiteTokenRestoreReq, WhiteTokenSaveReq,
 };
 use crate::core::server::web::vo::res::{
-    ClientInfo, ClientStatusInfo, GroupList, NetworkInfo, SubnetInfo, TokenLimitInfo, VersionInfo,
-    WhiteTokenInfo, WGData, WgConfig,
+    ClientInfo, ClientStatusInfo, GroupList, NetworkInfo, SubnetInfo, TokenLimitInfo,
+    VersionInfo, WhiteTokenDeleteInfo, WhiteTokenExportInfo, WhiteTokenImportInfo, WhiteTokenInfo,
+    WhiteTokenItem, WGData, WgConfig,
 };
-use crate::core::store::token_limit_store::{LIMIT_MAX, LIMIT_MIN};
+use crate::core::store::token_limit_store::{TokenLimitConfig, LIMIT_MAX, LIMIT_MIN};
+use crate::core::store::token_store::{merge_add_only, TokenRecord, TokenStore, DATE_FMT};
 use crate::core::service::server::{generate_ip, RegisterClientRequest};
 use crate::core::store::cache::AppCache;
 use crate::ConfigInfo;
+
+/// 页面展示统一按北京时间（UTC+8）格式化，不受服务端系统时区设置影响。
+fn fmt_beijing(dt: &chrono::DateTime<chrono::Local>) -> String {
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).expect("UTC+8 偏移总是合法");
+    dt.with_timezone(&offset).format("%Y-%m-%d %H:%M:%S").to_string()
+}
 
 #[derive(Clone)]
 pub struct VntsWebService {
@@ -31,15 +44,18 @@ pub struct VntsWebService {
     config: ConfigInfo,
     /// web 后台端口，由监听地址取得
     web_port: u16,
+    /// 组网数据端口的 UDP 句柄：删除 token 时用它向被踢的设备下发断连通知
+    udp: Arc<UdpSocket>,
     login_time: Arc<AtomicCell<(Instant, usize)>>,
 }
 
 impl VntsWebService {
-    pub fn new(cache: AppCache, config: ConfigInfo, web_port: u16) -> Self {
+    pub fn new(cache: AppCache, config: ConfigInfo, web_port: u16, udp: Arc<UdpSocket>) -> Self {
         Self {
             cache,
             config,
             web_port,
+            udp,
             login_time: Arc::new(AtomicCell::new((Instant::now(), 0))),
         }
     }
@@ -59,7 +75,8 @@ impl VntsWebService {
             white_token: {
                 let cfg = self.cache.token_store.get();
                 if cfg.enabled {
-                    Some(cfg.tokens)
+                    // 此处只输出 token 字符串（旧接口兼容），有效期等明细走 white_token 接口
+                    Some(cfg.tokens.into_iter().map(|r| r.token).collect())
                 } else {
                     None
                 }
@@ -94,28 +111,333 @@ impl VntsWebService {
     pub fn check_auth(&self, auth: &String) -> bool {
         self.cache.auth_map.get(auth).is_some()
     }
-    /// 读取 token 白名单设置
-    pub fn white_token(&self) -> WhiteTokenInfo {
-        let cfg = self.cache.token_store.get();
-        WhiteTokenInfo {
-            enabled: cfg.enabled,
-            tokens: cfg.tokens,
+    /// 记录转界面结构；limit 为设备数量限制的落盘设置(用于兼容读取旧版单条设置)
+    fn token_item(rec: &TokenRecord, limit: &TokenLimitConfig) -> WhiteTokenItem {
+        WhiteTokenItem {
+            token: rec.token.clone(),
+            valid_days: rec.valid_days,
+            activate_date: rec.activate_date.clone(),
+            expire_date: rec
+                .expire_date()
+                .map(|d| d.format(DATE_FMT).to_string()),
+            expired: rec.expired(),
+            relay: rec.relay,
+            // 该 token 自己的上限：记录里没设置就上报 null(前端按缺省值 255 显示)；
+            // 同时兼容读取旧版 token_limits.yaml 里的设置。不再与系统级上限联动
+            max_online: rec
+                .max_online
+                .or_else(|| limit.tokens.get(&rec.token).copied())
+                .filter(|v| *v >= LIMIT_MIN && *v <= LIMIT_MAX),
         }
     }
 
-    /// 保存 token 白名单设置（立即落盘、立即生效）
-    pub fn white_token_save(&self, req: WhiteTokenSaveReq) -> WhiteTokenInfo {
-        self.cache.token_store.save(req.enabled, req.tokens);
-        let info = self.white_token();
-        log::info!(
-            "token白名单已更新: enabled={}, tokens={:?}",
-            info.enabled,
-            info.tokens
-        );
-        info
+    /// 读取 token 管理设置：白名单 + 有效期/启用日期 + 中继开关 + 设备数量限制
+    pub fn white_token(&self) -> WhiteTokenInfo {
+        let cfg = self.cache.token_store.get();
+        let limit = self.cache.token_limit_store.get();
+        WhiteTokenInfo {
+            enabled: cfg.enabled,
+            tokens: cfg
+                .tokens
+                .iter()
+                .map(|r| Self::token_item(r, &limit))
+                .collect(),
+            limit_enabled: limit.enabled,
+            limit_system: limit.default,
+            limit_min: LIMIT_MIN,
+            limit_max: LIMIT_MAX,
+        }
     }
 
-    /// 读取 token 在线设备数上限设置
+    /// 保存 token 管理设置（立即落盘、立即生效）
+    ///
+    /// 一次保存同时落两处：token 记录（有效期、中继、该 token 自己的设备数量限制）写入
+    /// `white_tokens.yaml`，在线设备数限制总开关与系统级单 token 上限写入 `token_limits.yaml`。
+    ///
+    /// 校验口径：
+    /// - 系统级单 token 上限必须是 1-255 之间的整数，缺省表示沿用现有值；
+    /// - 各 token 自己的设备数量限制也必须是 1-255 之间的整数，留空即按缺省值 255；
+    /// - 两级上限相互独立、互不联动，保存时不做跨级比较，改系统级上限不会改动
+    ///   各 token 自己的设置。
+    pub fn white_token_save(&self, req: WhiteTokenSaveReq) -> Result<WhiteTokenInfo, String> {
+        let old = self.cache.token_limit_store.get();
+        let limit_enabled = req.limit_enabled.unwrap_or(old.enabled);
+        let limit_system = req.limit_system.unwrap_or(old.default);
+        if limit_system < LIMIT_MIN || limit_system > LIMIT_MAX {
+            return Err(format!(
+                "系统级单 token 设备上限需要填写 {}-{} 之间的整数",
+                LIMIT_MIN, LIMIT_MAX
+            ));
+        }
+        // 每条 token 只校验自己的取值范围；两级互不影响，不跨级比较
+        for t in &req.tokens {
+            let Some(v) = t.max_online else { continue };
+            let token = t.token.trim().to_string();
+            if v < LIMIT_MIN || v > LIMIT_MAX {
+                return Err(format!(
+                    "token「{}」的设备数量限制需要填写 {}-{} 之间的整数",
+                    token, LIMIT_MIN, LIMIT_MAX
+                ));
+            }
+        }
+        let records: Vec<TokenRecord> = req
+            .tokens
+            .into_iter()
+            .map(|t| TokenRecord {
+                token: t.token,
+                valid_days: t.valid_days,
+                activate_date: None,
+                relay: t.relay,
+                // 填了就按填写的值存，留空即缺省；不再与系统级上限联动
+                max_online: t.max_online,
+            })
+            .collect();
+        self.cache.token_store.save(req.enabled, records);
+        // 单条上限已随 token 记录落盘，这里只保存总开关与系统级上限，
+        // 并清空旧版文件里遗留的单条设置（保存一次即完成迁移）
+        self.cache
+            .token_limit_store
+            .save(limit_enabled, limit_system, Default::default());
+        let info = self.white_token();
+        log::info!(
+            "token管理已更新: enabled={}, 共 {} 条；设备上限 enabled={}, 系统级={}",
+            info.enabled,
+            info.tokens.len(),
+            info.limit_enabled,
+            info.limit_system
+        );
+        Ok(info)
+    }
+
+    /// 批量导入 token（上传 YAML/CSV 文件内容）：只做「加」
+    ///
+    /// 只把内容里的新 token 追加到现有列表，**不修改任何已有 token**；
+    /// 内容里只要出现已存在于列表的 token，整份导入会被拒绝、不做任何改动。
+    /// 导入不改变白名单总开关。
+    pub fn white_token_import(
+        &self,
+        req: WhiteTokenImportReq,
+    ) -> Result<WhiteTokenImportInfo, String> {
+        if req.content.trim().is_empty() {
+            return Err("导入内容为空".to_string());
+        }
+        let parse = TokenStore::parse_import(&req.content, &req.format);
+        if parse.records.is_empty() {
+            return Err(format!(
+                "没有解析到可用的 token（已跳过 {} 条），请检查文件格式",
+                parse.skipped
+            ));
+        }
+        let mut merged = self.cache.token_store.records();
+        // 纯增量合并：出现任何一个已存在的 token 就整体拒绝（不做任何改动）
+        let added = merge_add_only(&mut merged, parse.records)?;
+        let enabled = self.cache.token_store.get().enabled;
+        self.cache.token_store.save(enabled, merged);
+        let info = self.white_token();
+        log::info!(
+            "token批量导入完成: 新增 {}，跳过 {}，共 {} 条（原有 token 未改动，开关未改动）",
+            added,
+            parse.skipped,
+            info.tokens.len()
+        );
+        Ok(WhiteTokenImportInfo {
+            imported: added,
+            updated: 0,
+            skipped: parse.skipped,
+            total: info.tokens.len(),
+            tokens: info,
+        })
+    }
+
+    /// 导出 token 备份：生成整份白名单设置的 YAML 文本，供前端保存成文件
+    ///
+    /// 内容含每条 token 的有效期、启用日期与中继开关，可在另一台服务端用「恢复」导回。
+    pub fn white_token_export(&self) -> WhiteTokenExportInfo {
+        let cfg = self.cache.token_store.get();
+        let content = self.cache.token_store.to_yaml();
+        let filename = format!(
+            "white_tokens_{}.yaml",
+            chrono::Local::now().format("%Y%m%d%H%M%S")
+        );
+        let total = cfg.tokens.len();
+        log::info!(
+            "token白名单已导出备份: enabled={}, 共 {} 条",
+            cfg.enabled,
+            total
+        );
+        WhiteTokenExportInfo {
+            content,
+            filename,
+            enabled: cfg.enabled,
+            total,
+        }
+    }
+
+    /// 从备份文件恢复 token 列表：用备份里的记录整体覆盖现有列表
+    ///
+    /// **只恢复列表，白名单总开关保持不变**：备份文件里记的开关值会被忽略，
+    /// 是否启用限制仍按现场设置，避免异机恢复时把开关一起带过来。
+    pub fn white_token_restore(
+        &self,
+        req: WhiteTokenRestoreReq,
+    ) -> Result<WhiteTokenImportInfo, String> {
+        if req.content.trim().is_empty() {
+            return Err("恢复内容为空".to_string());
+        }
+        let parse = TokenStore::parse_import(&req.content, &req.format);
+        if parse.records.is_empty() {
+            return Err(format!(
+                "没有解析到可用的 token（已跳过 {} 条），请检查备份文件",
+                parse.skipped
+            ));
+        }
+        let before: Vec<String> = self
+            .cache
+            .token_store
+            .records()
+            .into_iter()
+            .map(|r| r.token)
+            .collect();
+        let records = parse.records;
+        // 备份里原本已在列表中的算「覆盖」，其余算「新增」
+        let updated = records
+            .iter()
+            .filter(|r| before.iter().any(|t| t == &r.token))
+            .count();
+        let imported = records.len() - updated;
+        // 只覆盖列表，开关保持当前值
+        self.cache.token_store.restore_list(records);
+        let info = self.white_token();
+        log::info!(
+            "token白名单已从备份恢复: 新增 {}，覆盖 {}，跳过 {}，共 {} 条；开关保持不变(enabled={})",
+            imported,
+            updated,
+            parse.skipped,
+            info.tokens.len(),
+            info.enabled
+        );
+        Ok(WhiteTokenImportInfo {
+            imported,
+            updated,
+            skipped: parse.skipped,
+            total: info.tokens.len(),
+            tokens: info,
+        })
+    }
+
+    /// 清理一个组网 token 的活动状态：把该 token 下的设备全部断开，并释放它已分配的虚拟 IP
+    ///
+    /// 默认只清「活动状态」：清空该组网的设备记录（记录键即已分配的虚拟 IP，随之
+    /// 一并释放，设备重新注册即可重新分配或拿回这些 IP），白名单里的记录原样保留、
+    /// 总开关不变。请求带 `sync_white = true` 时，额外把该 token 从白名单中删除并
+    /// 立即写盘，此时白名单已启用且已无该 token，设备将无法再注册。
+    ///
+    /// 断开方式与客户端约定一致：向设备下发服务端 Disconnect 错误包，客户端收到后
+    /// 会立即重新握手并重新注册；TCP 设备在记录被清掉时写端一并关闭。
+    pub async fn white_token_delete(
+        &self,
+        req: WhiteTokenDeleteReq,
+    ) -> Result<WhiteTokenDeleteInfo, String> {
+        let token = req.token.trim().to_string();
+        if token.is_empty() {
+            return Err("token 不能为空".to_string());
+        }
+        let sync_white = req.sync_white;
+        // 1) 仅在需要同步删白名单时动列表；默认保留白名单记录，只清活动状态
+        let removed_record = if sync_white {
+            self.cache.token_store.remove(&token)
+        } else {
+            false
+        };
+
+        // 2) 把使用该 token 的设备全部断开，并释放该 token 已分配的虚拟 IP
+        //    （整组设备记录被清空，记录键即虚拟 IP，等于全部释放，设备可重新注册拿回）
+        let mut kicked = 0usize;
+        let mut devices = 0usize;
+        let mut pending: Vec<(SocketAddr, bool, Ipv4Addr)> = Vec::new();
+        if let Some(network_info) = self.cache.virtual_network.remove(&token) {
+            let mut guard = network_info.write();
+            devices = guard.clients.len();
+            for (ip, client) in guard.clients.drain() {
+                if client.online {
+                    kicked += 1;
+                    pending.push((client.address, client.server_secret, Ipv4Addr::from(ip)));
+                }
+                if let Some(key) = client.wireguard {
+                    self.cache.wg_group_map.remove(&key);
+                }
+                // 记录被丢弃后 tcp_sender 一并释放，TCP 设备的写端随之关闭
+                self.cache.ip_session.remove(&(token.clone(), ip));
+            }
+            guard.epoch += 1;
+        }
+
+        // 3) 下发断开通知：UDP 设备立即掉线并重新握手注册
+        for (addr, server_secret, virtual_ip) in pending {
+            match self.disconnect_packet(virtual_ip, addr, server_secret) {
+                Ok(bytes) => {
+                    if let Err(e) = self.udp.send_to(&bytes, addr).await {
+                        log::warn!("踢下线下发失败 {:?} {}: {}", addr, token, e);
+                    }
+                }
+                Err(e) => log::warn!("踢下线组装失败 {:?} {}: {}", addr, token, e),
+            }
+        }
+
+        // 4) 清理该组网遗留的子网人工设置
+        let removed_subnet = self.cache.subnet_store.remove_group(&token);
+
+        let info = self.white_token();
+        let in_white = info.tokens.iter().any(|t| t.token == token);
+        log::info!(
+            "已清理组网token活动状态: {}，同步删白名单: {}，白名单记录: {}，踢下线 {} 台，释放虚拟IP {} 个，清理子网设置 {} 条；开关enabled={}，仍在白名单={}",
+            token,
+            sync_white,
+            removed_record,
+            kicked,
+            devices,
+            removed_subnet,
+            info.enabled,
+            in_white
+        );
+        Ok(WhiteTokenDeleteInfo {
+            token,
+            sync_white,
+            removed_record,
+            in_white,
+            kicked,
+            devices,
+            enabled: info.enabled,
+            tokens: info,
+        })
+    }
+
+    /// 组装「断开连接」错误包：字段与数据通道响应保持一致（common_param），
+    /// 设备侧启用加密时用该来源地址已存的会话密钥加密
+    fn disconnect_packet(
+        &self,
+        virtual_ip: Ipv4Addr,
+        addr: SocketAddr,
+        server_secret: bool,
+    ) -> anyhow::Result<Vec<u8>> {
+        let rs = vec![0u8; 12 + ENCRYPTION_RESERVED];
+        let mut packet = NetPacket::new_encrypt(rs)?;
+        packet.set_transport_protocol(error_packet::Protocol::Disconnect.into());
+        packet.set_protocol(Protocol::Error);
+        packet.set_default_version();
+        packet.set_destination(virtual_ip);
+        packet.set_source(self.config.gateway);
+        packet.first_set_ttl(MAX_TTL);
+        packet.set_gateway_flag(true);
+        if server_secret {
+            match self.cache.cipher_session.get(&addr) {
+                Some(aes) => aes.encrypt_ipv4(&mut packet)?,
+                None => log::warn!("缺少会话密钥，明文下发断开通知 {:?}", addr),
+            }
+        }
+        Ok(packet.buffer().to_vec())
+    }
+
     pub fn token_limit(&self) -> TokenLimitInfo {
         let cfg = self.cache.token_limit_store.get();
         TokenLimitInfo {
@@ -294,10 +616,7 @@ impl VntsWebService {
                         up_stream: client_status.up_stream,
                         down_stream: client_status.down_stream,
                         is_cone: client_status.is_cone,
-                        update_time: format!(
-                            "{}",
-                            client_status.update_time.format("%Y-%m-%d %H:%M:%S")
-                        ),
+                        update_time: fmt_beijing(&client_status.update_time),
                     })
                 } else {
                     None
@@ -318,7 +637,7 @@ impl VntsWebService {
                     online: info.online,
                     virtual_ip: info.virtual_ip.into(),
                     status_info,
-                    last_join_time: info.last_join_time.format("%Y-%m-%d %H:%M:%S").to_string(),
+                    last_join_time: fmt_beijing(&info.last_join_time),
                     out_ips: info
                         .out_ips
                         .iter()

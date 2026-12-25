@@ -1,4 +1,4 @@
-/* VNT 服务端管理后台逻辑：token 标签 + 设备列表 + 服务端版本 + token 白名单 */
+/* VNT 服务端管理后台逻辑：token 标签 + 设备列表 + 服务端版本 + token 管理 */
 (function () {
     'use strict';
 
@@ -11,8 +11,15 @@
         auto: true,
         timer: null,
         filter: '',
-        white: { enabled: false, tokens: [] },
-        limit: { enabled: true, default: 100, min: 1, max: 255, tokens: {} }
+        white: {
+            enabled: false,
+            tokens: [],
+            search: '',
+            limitEnabled: true,
+            limitSystem: 255,
+            limitMin: 1,
+            limitMax: 255
+        }
     };
 
     function $(id) {
@@ -114,8 +121,7 @@
                 ['子网掩码', v.netmask],
                 ['广播地址', v.broadcast],
                 ['指纹校验', v.check_finger ? '已开启' : '未开启'],
-                ['token 白名单', v.white_token && v.white_token.length ? v.white_token.join('、') : '未限制'],
-                ['在线设备数上限', v.token_limit ? (v.token_limit.enabled ? ('启用，默认 ' + v.token_limit.default + '（' + v.token_limit.min + '-' + v.token_limit.max + '）') : '未限制') : '未限制']
+                ['在线设备数上限', v.token_limit ? (v.token_limit.enabled ? ('启用，系统级单 token 上限 ' + v.token_limit.default + '（' + v.token_limit.min + '-' + v.token_limit.max + '）') : '未限制') : '未限制']
             ];
             var table = el('table');
             var tbody = el('tbody');
@@ -195,6 +201,15 @@
                 count.textContent = '-';
             }
             item.appendChild(count);
+            var del = el('span', 'group-del', '×');
+            del.title = '清理该 token 的活动状态（设备踢下线并释放已分配虚拟 IP）';
+            del.onclick = function (ev) {
+                if (ev && ev.stopPropagation) {
+                    ev.stopPropagation();
+                }
+                askDeleteToken(g);
+            };
+            item.appendChild(del);
             item.onclick = function () {
                 selectGroup(g);
             };
@@ -416,6 +431,73 @@
         });
     }
 
+    /* 清理组网 token 的活动状态：弹窗三选一——否(默认)只清活动状态、是同步删白名单、取消不操作 */
+    var pendingDeleteToken = null;
+
+    function askDeleteToken(token) {
+        pendingDeleteToken = token;
+        $('delTokenName').textContent = token;
+        $('delTokenAlert').className = 'alert';
+        openModal('delTokenModal');
+        var btn = $('delTokenNo');
+        if (btn && btn.focus) {
+            btn.focus();
+        }
+    }
+
+    function cancelDeleteToken() {
+        pendingDeleteToken = null;
+        closeModal('delTokenModal');
+    }
+
+    function doDeleteToken(syncWhite) {
+        var token = pendingDeleteToken;
+        if (!token) {
+            return;
+        }
+        $('delTokenAlert').className = 'alert';
+        post('api/white_token_delete', { token: token, sync_white: !!syncWhite }).then(function (res) {
+            if (!res || res.code !== 200 || !res.data) {
+                $('delTokenAlert').textContent = '操作失败：' + ((res && res.message) ? res.message : '未知错误');
+                $('delTokenAlert').className = 'alert show';
+                return;
+            }
+            var d = res.data;
+            var msg = '已清除 token「' + d.token + '」的活动状态\n'
+                + '· 踢下线设备：' + d.kicked + ' / ' + d.devices + ' 台\n'
+                + '· 释放已分配虚拟 IP：' + d.devices + ' 个\n'
+                + '· 白名单记录：' + (d.sync_white
+                    ? (d.removed_record ? '已同步删除并写盘' : '原本不在列表，未改动')
+                    : '保留未改动');
+            if (d.in_white) {
+                msg += '\n该 token 仍在白名单中，设备重新注册不受影响';
+                if (d.enabled) {
+                    msg += '（白名单已启用，此 token 允许注册）';
+                }
+            } else {
+                msg += '\n该 token 已不在白名单中';
+                if (d.enabled) {
+                    msg += '，白名单已启用，设备将无法再注册';
+                } else {
+                    msg += '，但白名单未启用，设备仍可注册';
+                }
+            }
+            window.alert(msg);
+            closeModal('delTokenModal');
+            pendingDeleteToken = null;
+            loadGroups().catch(function () { });
+            refreshCounts();
+            if (state.current === token) {
+                state.current = null;
+                state.info = null;
+                renderPanel();
+            }
+        }).catch(function () {
+            $('delTokenAlert').textContent = '请求服务端失败';
+            $('delTokenAlert').className = 'alert show';
+        });
+    }
+
     /* ---------------- WireGuard 接入配置 ---------------- */
 
     function buildWgConfig(d, info) {
@@ -438,23 +520,45 @@
         openModal('wgModal');
     }
 
-    /* ---------------- token 白名单 ---------------- */
+    /* ---------------- token 管理（白名单 / 有效期 / 中继） ---------------- */
+
+    function whiteEmpty() {
+        return {
+            enabled: false,
+            tokens: [],
+            search: '',
+            limitEnabled: true,
+            limitSystem: 255,
+            limitMin: 1,
+            limitMax: 255
+        };
+    }
+
+    /* 把接口返回的 token 管理设置转成前端状态 */
+    function toWhiteState(d) {
+        return {
+            enabled: !!(d && d.enabled),
+            tokens: (d && d.tokens ? d.tokens : []).slice(),
+            search: '',
+            limitEnabled: !d || d.limit_enabled !== false,
+            limitSystem: (d && d.limit_system) || 255,
+            limitMin: (d && d.limit_min) || 1,
+            limitMax: (d && d.limit_max) || 255
+        };
+    }
 
     function openWhiteModal() {
         $('whiteAlert').className = 'alert';
         post('api/white_token', {}).then(function (res) {
             if (res && res.code === 200 && res.data) {
-                state.white = {
-                    enabled: !!res.data.enabled,
-                    tokens: (res.data.tokens || []).slice()
-                };
+                state.white = toWhiteState(res.data);
             } else {
-                state.white = { enabled: false, tokens: [] };
+                state.white = whiteEmpty();
             }
             renderWhite();
             openModal('whiteModal');
         }).catch(function () {
-            state.white = { enabled: false, tokens: [] };
+            state.white = whiteEmpty();
             renderWhite();
             openModal('whiteModal');
         });
@@ -462,24 +566,112 @@
 
     function renderWhite() {
         $('whiteEnable').checked = state.white.enabled;
-
+        $('limitEnable').checked = state.white.limitEnabled;
+        $('limitSystem').value = state.white.limitSystem;
         var list = $('whiteList');
         list.innerHTML = '';
-        if (!state.white.tokens.length) {
-            list.appendChild(el('span', 'muted', '白名单为空'));
+        var sb = $('whiteSearch');
+        if (sb && (state.white.search || '') === '' && sb.value) {
+            sb.value = '';
         }
-        state.white.tokens.forEach(function (t) {
-            var chip = el('span', 'chip blue', t);
+        var kw = (state.white.search || '').trim().toLowerCase();
+        var shown = state.white.tokens.filter(function (t) {
+            return !kw || String(t.token).toLowerCase().indexOf(kw) > -1;
+        });
+        var countLine = el('div', 'list-count', kw
+            ? ('匹配 ' + shown.length + ' / 共 ' + state.white.tokens.length + ' 条')
+            : ('共 ' + state.white.tokens.length + ' 条'));
+        list.appendChild(countLine);
+        if (!shown.length) {
+            list.appendChild(el('span', 'muted', state.white.tokens.length ? '没有匹配的 token' : '列表为空'));
+        }
+        shown.forEach(function (t) {
+            var idx = state.white.tokens.indexOf(t);
+            var row = el('div');
+            row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap';
+
+            var name = el('span', null, t.token);
+            name.style.cssText = 'flex:1;min-width:150px;word-break:break-all';
+            row.appendChild(name);
+
+            var days = document.createElement('input');
+            days.type = 'number';
+            days.min = '0';
+            days.max = '65535';
+            days.title = '有效期(天)，0 表示永久';
+            days.style.width = '86px';
+            days.value = t.valid_days || 0;
+            days.onchange = function () {
+                var v = parseInt(this.value, 10);
+                t.valid_days = (!v || v < 0) ? 0 : v;
+                this.value = t.valid_days;
+            };
+            row.appendChild(days);
+
+            // 启用日期与到期日一并显示；到期日为最后可用日，该日 24:00（次日 0 点）前仍有效
+            var state1 = el('span', null, '');
+            state1.style.cssText = 'min-width:200px;color:#6b7280';
+            var parts = [];
+            parts.push(t.activate_date ? ('启用 ' + t.activate_date) : '未启用');
+            if (t.expired) {
+                parts.push('已过期 ' + (t.expire_date || ''));
+                state1.style.color = '#dc2626';
+                state1.title = '已过到期日（到期日当天 24 点前仍有效）';
+            } else if (t.expire_date) {
+                parts.push('到期 ' + t.expire_date);
+                state1.title = '到期日当天 24:00（次日 0 点）前仍可注册';
+            } else {
+                parts.push('永久有效');
+            }
+            state1.textContent = parts.join('，');
+            row.appendChild(state1);
+
+            var limitBox = document.createElement('input');
+            limitBox.type = 'number';
+            limitBox.min = String(state.white.limitMin);
+            limitBox.max = String(state.white.limitMax);
+            limitBox.style.width = '92px';
+            limitBox.title = '该 token 的在线设备数量限制，留空表示 255（可填 1-255）';
+            limitBox.placeholder = '255';
+            if (t.max_online) {
+                limitBox.value = t.max_online;
+            }
+            limitBox.onchange = function () {
+                var v = parseInt(this.value, 10);
+                if (!v || v < state.white.limitMin || v > state.white.limitMax) {
+                    t.max_online = null;
+                    this.value = '';
+                    return;
+                }
+                t.max_online = v;
+                this.value = v;
+            };
+            row.appendChild(limitBox);
+
+            var relayWrap = document.createElement('label');
+            relayWrap.style.cssText = 'display:flex;align-items:center;gap:4px;cursor:pointer';
+            var relayBox = document.createElement('input');
+            relayBox.type = 'checkbox';
+            relayBox.checked = !!t.relay;
+            relayBox.onchange = function () {
+                t.relay = this.checked;
+            };
+            relayWrap.appendChild(relayBox);
+            relayWrap.appendChild(document.createTextNode('中继'));
+            row.appendChild(relayWrap);
+
             var x = el('button', 'chip-x', '×');
-            x.title = '从白名单移除';
+            x.title = '从列表移除';
             x.onclick = function () {
-                state.white.tokens = state.white.tokens.filter(function (v) {
-                    return v !== t;
-                });
+                if (!window.confirm('确定从白名单中移除该 token？\ntoken：' + t.token +
+                    '\n\n移除后需点击“保存”才会写入服务端生效。')) {
+                    return;
+                }
+                state.white.tokens.splice(idx, 1);
                 renderWhite();
             };
-            chip.appendChild(x);
-            list.appendChild(chip);
+            row.appendChild(x);
+            list.appendChild(row);
         });
 
         var groups = $('whiteGroups');
@@ -488,14 +680,16 @@
             groups.appendChild(el('span', 'muted', '暂无组网 token'));
         }
         state.groups.forEach(function (t) {
-            var inList = state.white.tokens.indexOf(t) > -1;
+            var inList = state.white.tokens.some(function (v) {
+                return v.token === t;
+            });
             var chip = el('button', 'chip' + (inList ? ' on' : ''), t);
-            chip.title = inList ? '已在白名单中' : '点击加入白名单';
+            chip.title = inList ? '已在列表中' : '点击加入列表';
             if (inList) {
                 chip.disabled = true;
             } else {
                 chip.onclick = function () {
-                    state.white.tokens.push(t);
+                    state.white.tokens.push({ token: t, valid_days: 0, relay: true, max_online: null });
                     renderWhite();
                 };
             }
@@ -508,8 +702,8 @@
         if (!v) {
             return;
         }
-        if (state.white.tokens.indexOf(v) === -1) {
-            state.white.tokens.push(v);
+        if (!state.white.tokens.some(function (x) { return x.token === v; })) {
+            state.white.tokens.push({ token: v, valid_days: 0, relay: true, max_online: null });
         }
         $('whiteInput').value = '';
         renderWhite();
@@ -518,9 +712,37 @@
     function saveWhite() {
         $('whiteAlert').className = 'alert';
         state.white.enabled = $('whiteEnable').checked;
+        state.white.limitEnabled = $('limitEnable').checked;
+        var sys = parseInt($('limitSystem').value, 10);
+        if (!sys || sys < state.white.limitMin || sys > state.white.limitMax) {
+            $('whiteAlert').textContent = '系统级单 token 设备上限需要填写 ' + state.white.limitMin + '-' +
+                state.white.limitMax + ' 之间的整数';
+            $('whiteAlert').className = 'alert show';
+            return;
+        }
+        state.white.limitSystem = sys;
+        // 两级上限互不影响：这里只校验每条自己的取值范围，不跨级比较
+        var records = [];
+        for (var i = 0; i < state.white.tokens.length; i++) {
+            var t = state.white.tokens[i];
+            if (t.max_online && (t.max_online < state.white.limitMin || t.max_online > state.white.limitMax)) {
+                $('whiteAlert').textContent = 'token「' + t.token + '」的设备数量限制需要填写 ' +
+                    state.white.limitMin + '-' + state.white.limitMax + ' 之间的整数';
+                $('whiteAlert').className = 'alert show';
+                return;
+            }
+            records.push({
+                token: t.token,
+                valid_days: t.valid_days || 0,
+                relay: !!t.relay,
+                max_online: t.max_online || null
+            });
+        }
         post('api/white_token_save', {
             enabled: state.white.enabled,
-            tokens: state.white.tokens
+            tokens: records,
+            limit_enabled: state.white.limitEnabled,
+            limit_system: sys
         }).then(function (res) {
             if (res && res.code === 200) {
                 closeModal('whiteModal');
@@ -534,96 +756,135 @@
         });
     }
 
-    /* ---------------- token 在线设备数上限 ---------------- */
+    function nameFormat(name) {
+        name = (name || '').toLowerCase();
+        if (name.indexOf('.csv') > -1) {
+            return 'csv';
+        }
+        if (name.indexOf('.yaml') > -1 || name.indexOf('.yml') > -1) {
+            return 'yaml';
+        }
+        return '';
+    }
 
-    function openLimitModal() {
-        $('limitAlert').className = 'alert';
-        post('api/token_limit', {}).then(function (res) {
+    function downloadText(filename, text) {
+        var blob = new Blob([text], { type: 'text/yaml;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = filename || 'white_tokens.yaml';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function () {
+            URL.revokeObjectURL(url);
+        }, 2000);
+    }
+
+    /* 导出备份：拿到整份 white_tokens.yaml，存到本机或带到另一台服务端 */
+    function exportWhite() {
+        $('whiteAlert').className = 'alert';
+        post('api/white_token_export', {}).then(function (res) {
             if (res && res.code === 200 && res.data) {
-                state.limit = {
-                    enabled: !!res.data.enabled,
-                    default: res.data.default || 100,
-                    min: res.data.min || 1,
-                    max: res.data.max || 255,
-                    tokens: res.data.tokens || {}
-                };
+                var d = res.data;
+                downloadText(d.filename || 'white_tokens.yaml', d.content || '');
+                $('whiteAlert').textContent = '已导出 ' + (d.total || 0) +
+                    ' 条 token 的备份文件（含有效期、启用日期与中继开关）';
+                $('whiteAlert').className = 'alert show';
             } else {
-                state.limit = { enabled: true, default: 100, min: 1, max: 255, tokens: {} };
+                $('whiteAlert').textContent = '导出失败：' + ((res && res.message) ? res.message : '未知错误');
+                $('whiteAlert').className = 'alert show';
             }
-            renderLimit();
-            openModal('limitModal');
         }).catch(function () {
-            state.limit = { enabled: true, default: 100, min: 1, max: 255, tokens: {} };
-            renderLimit();
-            openModal('limitModal');
+            $('whiteAlert').textContent = '请求服务端失败';
+            $('whiteAlert').className = 'alert show';
         });
     }
 
-    function renderLimit() {
-        $('limitEnable').checked = state.limit.enabled;
-        $('limitDefault').value = state.limit.default;
-
-        var box = $('limitTokens');
-        box.innerHTML = '';
-        if (!state.groups.length) {
-            box.appendChild(el('span', 'muted', '暂无组网 token'));
+    /* 从备份恢复：整体覆盖 token 列表，白名单开关保持不变 */
+    function restoreWhite() {
+        $('whiteAlert').className = 'alert';
+        var input = $('whiteRestoreFile');
+        if (!input.files || !input.files.length) {
+            $('whiteAlert').textContent = '请先选择备份文件';
+            $('whiteAlert').className = 'alert show';
             return;
         }
-        state.groups.forEach(function (t) {
-            var row = el('div');
-            row.style.cssText = 'display:flex;align-items:center;gap:8px;margin:6px 0';
-            var name = el('span', null, t);
-            name.style.cssText = 'flex:1;word-break:break-all';
-            row.appendChild(name);
-
-            var input = document.createElement('input');
-            input.type = 'number';
-            input.style.width = '90px';
-            input.min = String(state.limit.min);
-            input.max = String(state.limit.max);
-            input.placeholder = '默认';
-            if (state.limit.tokens[t]) {
-                input.value = state.limit.tokens[t];
-            }
-            input.onchange = function () {
-                var v = parseInt(this.value, 10);
-                if (!v || v < state.limit.min || v > state.limit.max) {
-                    delete state.limit.tokens[t];
-                    this.value = '';
+        var file = input.files[0];
+        var format = nameFormat(file.name);
+        if (!window.confirm('恢复将用备份文件里的 token 整体覆盖现有列表\n' +
+            '（白名单开关保持不变，只恢复列表）。\n\n文件：' + file.name + '\n\n确定继续？')) {
+            return;
+        }
+        var reader = new FileReader();
+        reader.onload = function () {
+            post('api/white_token_restore', {
+                content: String(reader.result || ''),
+                format: format
+            }).then(function (res) {
+                if (res && res.code === 200 && res.data) {
+                    var d = res.data;
+                    state.white = toWhiteState(d.tokens);
+                    renderWhite();
+                    input.value = '';
+                    $('whiteAlert').textContent = '恢复完成：当前共 ' + d.total + ' 条（新增 ' + d.imported +
+                        '，覆盖 ' + d.updated + '，跳过 ' + d.skipped + '）；白名单开关未改动';
+                    $('whiteAlert').className = 'alert show';
                 } else {
-                    state.limit.tokens[t] = v;
+                    $('whiteAlert').textContent = '恢复失败：' + ((res && res.message) ? res.message : '未知错误');
+                    $('whiteAlert').className = 'alert show';
                 }
-            };
-            row.appendChild(input);
-            box.appendChild(row);
-        });
+            }).catch(function () {
+                $('whiteAlert').textContent = '请求服务端失败';
+                $('whiteAlert').className = 'alert show';
+            });
+        };
+        reader.onerror = function () {
+            $('whiteAlert').textContent = '读取文件失败';
+            $('whiteAlert').className = 'alert show';
+        };
+        reader.readAsText(file);
     }
 
-    function saveLimit() {
-        $('limitAlert').className = 'alert';
-        state.limit.enabled = $('limitEnable').checked;
-        var def = parseInt($('limitDefault').value, 10);
-        if (!def || def < state.limit.min || def > state.limit.max) {
-            $('limitAlert').textContent = '默认上限需要填写 ' + state.limit.min + '-' + state.limit.max + ' 之间的整数';
-            $('limitAlert').className = 'alert show';
+    /* 批量导入：只追加新 token，不修改已有 token；出现已存在的 token 时整份拒绝 */
+    function importWhite() {
+        $('whiteAlert').className = 'alert';
+        var input = $('whiteFile');
+        if (!input.files || !input.files.length) {
+            $('whiteAlert').textContent = '请先选择 YAML 或 CSV 文件';
+            $('whiteAlert').className = 'alert show';
             return;
         }
-        state.limit.default = def;
-        post('api/token_limit_save', {
-            enabled: state.limit.enabled,
-            default: state.limit.default,
-            tokens: state.limit.tokens
-        }).then(function (res) {
-            if (res && res.code === 200) {
-                closeModal('limitModal');
-            } else {
-                $('limitAlert').textContent = '保存失败：' + ((res && res.message) ? res.message : '未知错误');
-                $('limitAlert').className = 'alert show';
-            }
-        }).catch(function () {
-            $('limitAlert').textContent = '请求服务端失败';
-            $('limitAlert').className = 'alert show';
-        });
+        var file = input.files[0];
+        var format = nameFormat(file.name);
+        var reader = new FileReader();
+        reader.onload = function () {
+            post('api/white_token_import', {
+                content: String(reader.result || ''),
+                format: format
+            }).then(function (res) {
+                if (res && res.code === 200 && res.data) {
+                    var d = res.data;
+                    state.white = toWhiteState(d.tokens);
+                    renderWhite();
+                    input.value = '';
+                    $('whiteAlert').textContent = '导入完成：新增 ' + d.imported + ' 条，跳过 ' +
+                        d.skipped + ' 条，当前共 ' + d.total + ' 条（已有 token 未改动）';
+                    $('whiteAlert').className = 'alert show';
+                } else {
+                    $('whiteAlert').textContent = '导入失败：' + ((res && res.message) ? res.message : '未知错误');
+                    $('whiteAlert').className = 'alert show';
+                }
+            }).catch(function () {
+                $('whiteAlert').textContent = '请求服务端失败';
+                $('whiteAlert').className = 'alert show';
+            });
+        };
+        reader.onerror = function () {
+            $('whiteAlert').textContent = '读取文件失败';
+            $('whiteAlert').className = 'alert show';
+        };
+        reader.readAsText(file);
     }
 
     /* ---------------- 通用工具 ---------------- */
@@ -693,6 +954,9 @@
             return;
         }
         bindModalClose();
+        $('delTokenNo').onclick = function () { doDeleteToken(false); };
+        $('delTokenYes').onclick = function () { doDeleteToken(true); };
+        $('delTokenCancel').onclick = cancelDeleteToken;
 
         $('filterInput').oninput = function () {
             state.filter = this.value;
@@ -707,10 +971,25 @@
         $('autoRefresh').onchange = function () {
             state.auto = this.checked;
         };
-        $('btnLimit').onclick = openLimitModal;
-        $('limitSave').onclick = saveLimit;
+        // 改系统级单 token 上限：只校验自身范围，不再联动修改各 token 自己的设置
+        $('limitSystem').onchange = function () {
+            var sys = parseInt(this.value, 10);
+            if (!sys || sys < state.white.limitMin || sys > state.white.limitMax) {
+                this.value = state.white.limitSystem;
+                return;
+            }
+            state.white.limitSystem = sys;
+            renderWhite();
+        };
         $('whiteAdd').onclick = addWhite;
+        $('whiteSearch').oninput = function () {
+            state.white.search = this.value;
+            renderWhite();
+        };
         $('whiteSave').onclick = saveWhite;
+        $('whiteImport').onclick = importWhite;
+        $('whiteExport').onclick = exportWhite;
+        $('whiteRestore').onclick = restoreWhite;
         $('whiteInput').onkeydown = function (e) {
             if (e.key === 'Enter' || e.keyCode === 13) {
                 addWhite();

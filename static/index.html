@@ -21,8 +21,7 @@
         </label>
         <button class="tb-btn" id="btnSys">系统信息</button>
         <button class="tb-btn" id="btnRefresh">刷新</button>
-        <button class="tb-btn" id="btnLimit">token 上限</button>
-        <button class="tb-btn primary" id="btnWhite">token 白名单</button>
+        <button class="tb-btn primary" id="btnWhite">token 管理</button>
         <button class="tb-btn" id="btnLogout">退出登录</button>
     </div>
 </header>
@@ -108,30 +107,53 @@
     </div>
 </div>
 
-<!-- token 白名单 -->
+<!-- token 管理：白名单 / 有效期 / 中继 -->
 <div class="modal" id="whiteModal">
-    <div class="modal-box">
+    <div class="modal-box wide">
         <div class="modal-head">
-            <h3>token 白名单</h3>
+            <h3>token 管理</h3>
             <button class="x" data-close="whiteModal">&times;</button>
         </div>
         <div class="modal-body">
-            <p class="hint">开启后，只有白名单内的组网 token 能连接本服务端，其余 token 注册会被拒绝；关闭则不限制任何 token。保存后立即生效并写入服务端程序目录。</p>
-            <label class="switch-line"><input type="checkbox" id="whiteEnable"> 启用白名单限制</label>
+            <div class="field">
+                <label>总体设置</label>
+                <div class="row-between" style="gap:14px;flex-wrap:wrap">
+                    <label class="switch-line"><input type="checkbox" id="whiteEnable"> 启用白名单限制</label>
+                    <label class="switch-line"><input type="checkbox" id="limitEnable"> 启用在线设备数限制</label>
+                    <label class="inline-field">系统级单 token 设备上限
+                        <input type="number" id="limitSystem" min="1" max="255" value="255">
+                    </label>
+                </div>
+            </div>
             <div class="alert" id="whiteAlert"></div>
             <div class="field">
-                <label for="whiteInput">添加 token</label>
-                <div class="row-between" style="gap:8px">
-                    <input type="text" id="whiteInput" placeholder="填入组网 token，回车或点添加">
-                    <button class="mini-btn blue" id="whiteAdd">添加</button>
+                <div class="row-between">
+                    <label>备份与恢复</label>
+                    <button class="mini-btn blue" id="whiteExport">备份Token数据</button>
+                </div>
+                <div class="row-between" style="gap:8px;flex-wrap:wrap">
+                    <input type="file" id="whiteRestoreFile" accept=".yaml,.yml,.csv,.txt">
+                    <button class="mini-btn" id="whiteRestore">恢复Token数据</button>
+                </div>
+                <div class="row-between" style="gap:8px;flex-wrap:wrap;margin-top:6px">
+                    <input type="file" id="whiteFile" accept=".yaml,.yml,.csv,.txt">
+                    <button class="mini-btn blue" id="whiteImport">批量导入Token</button>
                 </div>
             </div>
             <div class="field">
-                <label>白名单（点击标签上的 × 移除）</label>
-                <div class="chips" id="whiteList"></div>
+                <label for="whiteInput">手动增加 Token</label>
+                <div class="add-row">
+                    <input type="text" id="whiteSearch" class="token-search" placeholder="搜索 token（如 YF）">
+                    <input type="text" id="whiteInput" class="token-input" placeholder="填入组网 token，回车或点添加">
+                    <button class="mini-btn blue" id="whiteAdd">手动增加Token</button>
+                </div>
             </div>
             <div class="field">
-                <label>当前组网 token（点击加入白名单）</label>
+                <label>token 列表（有效期填 0 表示永久）</label>
+                <div id="whiteList"></div>
+            </div>
+            <div class="field">
+                <label>当前组网 token（点击加入列表）</label>
                 <div class="chips" id="whiteGroups"></div>
             </div>
         </div>
@@ -142,29 +164,25 @@
     </div>
 </div>
 
-<!-- token 在线设备数上限 -->
-<div class="modal" id="limitModal">
+<!-- 清理组网 token 活动状态：是否同步删除白名单，三选一 -->
+<div class="modal" id="delTokenModal">
     <div class="modal-box">
         <div class="modal-head">
-            <h3>token 在线设备数上限</h3>
-            <button class="x" data-close="limitModal">&times;</button>
+            <h3>清理组网 token 的活动状态</h3>
+            <button class="x" data-close="delTokenModal">&times;</button>
         </div>
         <div class="modal-body">
-            <p class="hint">开启后，同一个组网 token 同时在线的设备数达到上限时，新设备注册会被拒绝；已在线的设备重连不占用新名额。默认上限 100，允许范围 1-255，可针对单个 token 单独设置。</p>
-            <label class="switch-line"><input type="checkbox" id="limitEnable"> 启用在线设备数限制</label>
-            <div class="alert" id="limitAlert"></div>
-            <div class="field">
-                <label for="limitDefault">默认上限（未单独设置的 token 使用，1-255）</label>
-                <input type="number" id="limitDefault" min="1" max="255" value="100">
-            </div>
-            <div class="field">
-                <label>按 token 单独设置（留空表示使用默认上限）</label>
-                <div id="limitTokens"></div>
-            </div>
+            <p class="hint">token：<b id="delTokenName">-</b></p>
+            <p class="hint">是否同步删除白名单中的此 token：</p>
+            <p class="hint"><b>否</b>（默认，仅清活动状态）：名下设备全部踢下线，并释放该 token 已分配的所有虚拟 IP；白名单记录保留，设备随后仍可重新注册。</p>
+            <p class="hint"><b>是</b>（同步删白名单）：在上面清理之外，同时把该 token 从白名单中删除并写盘；白名单已启用时设备将无法再注册，等于停用并删除了这个 token。</p>
+            <p class="hint"><b>取消</b>：返回，不做任何操作和修改。</p>
+            <div class="alert" id="delTokenAlert"></div>
         </div>
         <div class="modal-foot">
-            <button class="tb-btn" data-close="limitModal" style="background:#fff;color:#1f2937;border-color:#e4e8ee">关闭</button>
-            <button class="tb-btn primary" id="limitSave">保存</button>
+            <button class="tb-btn" id="delTokenCancel" style="background:#fff;color:#1f2937;border-color:#e4e8ee">取消</button>
+            <button class="tb-btn" id="delTokenYes" style="background:#fff;color:#b42318;border-color:#fda29b">是（同步删白名单）</button>
+            <button class="tb-btn primary" id="delTokenNo">否（仅清活动状态）</button>
         </div>
     </div>
 </div>

@@ -33,12 +33,12 @@ pub async fn start(
     );
     let wg = WireGuardGroup::new(cache.clone(), config.clone(), udp.clone());
     let tcp_handle = tokio::spawn(tcp::start(TcpListener::from_std(tcp)?, handler.clone()));
-    let udp_handle = tokio::spawn(udp::start(udp, handler.clone(), wg));
+    let udp_handle = tokio::spawn(udp::start(udp.clone(), handler.clone(), wg));
     #[cfg(not(feature = "web"))]
     let _ = tokio::try_join!(tcp_handle, udp_handle);
     #[cfg(feature = "web")]
     if let Some(http) = http {
-        if let Err(e) = web::start(http, cache, config).await {
+        if let Err(e) = web::start(http, cache, config, udp).await {
             log::error!("{:?}", e);
         }
     } else {

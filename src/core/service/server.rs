@@ -198,6 +198,14 @@ impl ServerPacketHandler {
             return Err(Error::Disconnect)?;
         };
 
+        // 该 token 关闭中继时：服务端只做设备管理与 p2p 打洞，不再代为转发数据
+        if net_packet.protocol() == Protocol::IpTurn
+            && !self.cache.token_store.relay_enabled(&link_context.group)
+        {
+            log::info!("token已关闭中继，丢弃转发数据 group={}", link_context.group);
+            return Ok(None);
+        }
+
         match net_packet.protocol() {
             Protocol::Service => {
                 match protocol::service_packet::Protocol::from(net_packet.transport_protocol()) {
@@ -378,6 +386,11 @@ impl ServerPacketHandler {
             );
             Err(Error::TokenError)?
         }
+        // token 有效期：从首次注册当天起算，超过有效期的不再允许注册
+        if let Err(reason) = self.cache.token_store.check_expiry(&group_id) {
+            log::info!("token已过期，group_id={:?}，{}", group_id, reason);
+            Err(Error::TokenError)?
+        }
         let mut response = RegistrationResponse::new();
         //公网地址
         response.public_port = addr.port() as u32;
@@ -414,6 +427,10 @@ impl ServerPacketHandler {
             out_ips,
         };
         let register_response = generate_ip(&self.cache, register_client_request).await?;
+        // 注册成功即视为首次使用：为该 token 写入启用日期（有效期自此起算，立即落盘）
+        if self.cache.token_store.activate(&group_id) {
+            log::info!("token首次注册，写入启用日期，group_id={:?}", group_id);
+        }
         let virtual_ip = register_response.virtual_ip.into();
         response.virtual_gateway = gateway.into();
         response.virtual_netmask = netmask.into();
@@ -714,23 +731,33 @@ pub async fn generate_ip(
     let ip_range = auto_range_begin..gateway | (!netmask);
     let timestamp = Local::now().timestamp();
     let mut lock = v.write();
-    // token 在线设备数上限：达到上限后拒绝新设备注册；已在线的设备重连不占新名额
-    let limit = cache.token_limit_store.limit_for(&group_id);
-    if limit > 0 {
-        let online_others = lock
-            .clients
-            .values()
-            .filter(|c| c.online && c.device_id != device_id)
-            .count();
-        if online_others >= limit as usize {
-            log::warn!(
-                "token在线设备数已达上限({}),拒绝注册: group_id={:?}, device_id={:?}",
-                limit,
-                group_id,
-                device_id
-            );
-            Err(Error::AddressExhausted)?
-        }
+    // token 在线设备数上限：两级相互独立，先判系统级、再判该 token 自己的上限，
+    // 任一超限即拒绝注册；已在线的设备重连时不占新名额。两级上限互不联动，
+    // 因此备份、恢复或把 token 数据换到另一台服务端时无需处理两者之间的关系。
+    let online_others = lock
+        .clients
+        .values()
+        .filter(|c| c.online && c.device_id != device_id)
+        .count();
+    let system_limit = cache.system_online_limit();
+    if system_limit > 0 && online_others >= system_limit as usize {
+        log::warn!(
+            "token在线设备数已达系统级上限({}),拒绝注册: group_id={:?}, device_id={:?}",
+            system_limit,
+            group_id,
+            device_id
+        );
+        Err(Error::AddressExhausted)?
+    }
+    let token_limit = cache.token_online_limit(&group_id);
+    if token_limit > 0 && online_others >= token_limit as usize {
+        log::warn!(
+            "token在线设备数已达该token自己的上限({}),拒绝注册: group_id={:?}, device_id={:?}",
+            token_limit,
+            group_id,
+            device_id
+        );
+        Err(Error::AddressExhausted)?
     }
     let mut insert = true;
     if virtual_ip != 0 {
