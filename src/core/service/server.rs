@@ -60,6 +60,11 @@ impl ServerPacketHandler {
         addr: SocketAddr,
         tcp_sender: &Option<Sender<Vec<u8>>>,
     ) -> Result<Option<NetPacket<Vec<u8>>>> {
+        // 该来源所属的组网已被清理：丢弃连接上下文，使其后续请求走 Disconnect 分支。
+        // 只清连接上下文、保留 server_cipher，断开包才能被客户端正常解密
+        if self.cache.take_pending_disconnect(&addr) {
+            context.link_context = None;
+        }
         // 握手请求直接处理
         let source = net_packet.source();
         if net_packet.protocol() == Protocol::Service {

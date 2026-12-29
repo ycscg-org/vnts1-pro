@@ -54,6 +54,11 @@ async fn stream_handle(stream: TcpStream, addr: SocketAddr, handler: PacketHandl
     let (sender, mut receiver) = channel::<Vec<u8>>(100);
     tokio::spawn(async move {
         while let Some(data) = receiver.recv().await {
+            // 空数据包是服务端主动关闭的信号(如清理 token 踢下线)
+            if data.is_empty() {
+                log::info!("服务端主动关闭TCP连接 {}", addr);
+                break;
+            }
             let len = data.len();
             if len > TCP_MAX_PACKET_SIZE {
                 log::warn!("超过了tcp的最大长度传输 地址{}", addr);

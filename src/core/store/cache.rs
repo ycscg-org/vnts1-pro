@@ -25,6 +25,10 @@ pub struct AppCache {
     pub wg_group_map: Arc<DashMap<[u8; 32], WireGuardConfig>>,
     // 子网代理网段的人工设置(启用/停用)，落盘保存
     pub subnet_store: SubnetStore,
+    // 已被清理、待设备下次发包时通知断开的来源地址：命中即把该来源的连接上下文置空，
+    // 使其后续请求返回 Disconnect；会话密钥(cipher_session)不随之删除，
+    // 保证下发的断开包仍能用原会话密钥加密、被客户端正常解密
+    pub pending_disconnect: Arc<DashMap<SocketAddr, ()>>,
     // 组网 token 白名单，落盘保存
     pub token_store: TokenStore,
     // 组网 token 的在线设备数上限，落盘保存
@@ -115,6 +119,7 @@ impl AppCache {
             auth_map,
             wg_group_map,
             subnet_store: SubnetStore::new(crate::app_root().join("subnets.yaml")),
+            pending_disconnect: Default::default(),
             token_store: TokenStore::new(crate::app_root().join("white_tokens.yaml")),
             token_limit_store: TokenLimitStore::new(crate::app_root().join("token_limits.yaml")),
         }
@@ -161,5 +166,15 @@ impl AppCache {
         self.ip_session
             .insert(key, value, Duration::from_secs(24 * 3600))
             .await
+    }
+
+    /// 标记某个来源已被清理：待其下次发包时就地通知断开，避免停在"假在线"状态
+    pub fn mark_pending_disconnect(&self, addr: SocketAddr) {
+        self.pending_disconnect.insert(addr, ());
+    }
+
+    /// 取出并移除标记；返回 true 表示该来源所属的组网已被清理
+    pub fn take_pending_disconnect(&self, addr: &SocketAddr) -> bool {
+        self.pending_disconnect.remove(addr).is_some()
     }
 }

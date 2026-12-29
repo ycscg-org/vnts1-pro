@@ -1,0 +1,111 @@
+diff --git a/src/core/server/tcp.rs b/src/core/server/tcp.rs
+index f66b607..7bf9bc1 100644
+--- a/src/core/server/tcp.rs
++++ b/src/core/server/tcp.rs
+@@ -54,6 +54,12 @@ async fn stream_handle(stream: TcpStream, addr: SocketAddr, handler: PacketHandl
+     let (sender, mut receiver) = channel::<Vec<u8>>(100);
+     tokio::spawn(async move {
+         while let Some(data) = receiver.recv().await {
++            // 空数据包是服务端主动关闭的信号：写完已排队的数据后退出循环，
++            // 随后的 shutdown 关闭写端，客户端读到 EOF 即断开并重新建立连接
++            if data.is_empty() {
++                log::info!("服务端主动关闭TCP连接 {}", addr);
++                break;
++            }
+             let len = data.len();
+             if len > TCP_MAX_PACKET_SIZE {
+                 log::warn!("超过了tcp的最大长度传输 地址{}", addr);
+diff --git a/src/core/server/web/service/mod.rs b/src/core/server/web/service/mod.rs
+index 34a9fa5..029ff14 100644
+--- a/src/core/server/web/service/mod.rs
++++ b/src/core/server/web/service/mod.rs
+@@ -13,6 +13,7 @@ use rsa::rand_core::RngCore;
+ use crate::core::entity::{is_out_ip_stale, WireGuardConfig};
+ 
+ use tokio::net::UdpSocket;
++use tokio::sync::mpsc::Sender;
+ 
+ use crate::protocol::body::ENCRYPTION_RESERVED;
+ use crate::protocol::{error_packet, NetPacket, Protocol, MAX_TTL};
+@@ -333,7 +334,8 @@ impl VntsWebService {
+     /// 立即写盘，此时白名单已启用且已无该 token，设备将无法再注册。
+     ///
+     /// 断开方式与客户端约定一致：向设备下发服务端 Disconnect 错误包，客户端收到后
+-    /// 会立即重新握手并重新注册；TCP 设备在记录被清掉时写端一并关闭。
++    /// 会立即重新握手并重新注册。断开包按设备自己那条传输通道下发：TCP/websocket
++    /// 设备走它的写端并追加一个空包关闭信号以真正切断连接，UDP 设备按来源地址发 UDP。
+     pub async fn white_token_delete(
+         &self,
+         req: WhiteTokenDeleteReq,
+@@ -354,29 +356,47 @@ impl VntsWebService {
+         //    （整组设备记录被清空，记录键即虚拟 IP，等于全部释放，设备可重新注册拿回）
+         let mut kicked = 0usize;
+         let mut devices = 0usize;
+-        let mut pending: Vec<(SocketAddr, bool, Ipv4Addr)> = Vec::new();
++        // 待断开设备：(来源地址, 服务端是否加密, 虚拟IP, 该设备的写端)
++        let mut pending: Vec<(SocketAddr, bool, Ipv4Addr, Option<Sender<Vec<u8>>>)> = Vec::new();
+         if let Some(network_info) = self.cache.virtual_network.remove(&token) {
+             let mut guard = network_info.write();
+             devices = guard.clients.len();
+-            for (ip, client) in guard.clients.drain() {
++            for (ip, mut client) in guard.clients.drain() {
+                 if client.online {
+                     kicked += 1;
+-                    pending.push((client.address, client.server_secret, Ipv4Addr::from(ip)));
++                    pending.push((
++                        client.address,
++                        client.server_secret,
++                        Ipv4Addr::from(ip),
++                        client.tcp_sender.take(),
++                    ));
+                 }
+                 if let Some(key) = client.wireguard {
+                     self.cache.wg_group_map.remove(&key);
+                 }
+-                // 记录被丢弃后 tcp_sender 一并释放，TCP 设备的写端随之关闭
+                 self.cache.ip_session.remove(&(token.clone(), ip));
+             }
+             guard.epoch += 1;
+         }
+ 
+-        // 3) 下发断开通知：UDP 设备立即掉线并重新握手注册
+-        for (addr, server_secret, virtual_ip) in pending {
++        // 3) 下发断开通知：断开包必须走设备自己那条传输通道——
++        //    TCP / websocket 设备走它的写端（这类设备的 address 是连接端口，
++        //    用 UDP 发给这个端口客户端收不到），紧接着再发一个空包作为关闭信号，
++        //    让写端退出并 shutdown，真正切断这条连接；UDP 设备仍按来源地址发 UDP。
++        for (addr, server_secret, virtual_ip, tcp_sender) in pending {
+             match self.disconnect_packet(virtual_ip, addr, server_secret) {
+                 Ok(bytes) => {
+-                    if let Err(e) = self.udp.send_to(&bytes, addr).await {
++                    if let Some(sender) = tcp_sender {
++                        let udp_fallback = bytes.clone();
++                        if sender.send(bytes).await.is_err() {
++                            // 写端已关闭（连接已断）：退回 UDP 兜底
++                            if let Err(e) = self.udp.send_to(&udp_fallback, addr).await {
++                                log::warn!("踢下线下发失败(通道已断) {:?} {}: {}", addr, token, e);
++                            }
++                        } else if let Err(e) = sender.send(Vec::new()).await {
++                            log::warn!("踢下线关闭TCP连接失败 {:?} {}: {:?}", addr, token, e);
++                        }
++                    } else if let Err(e) = self.udp.send_to(&bytes, addr).await {
+                         log::warn!("踢下线下发失败 {:?} {}: {}", addr, token, e);
+                     }
+                 }
+diff --git a/src/core/server/websocket/mod.rs b/src/core/server/websocket/mod.rs
+index 40894ba..d87aad1 100644
+--- a/src/core/server/websocket/mod.rs
++++ b/src/core/server/websocket/mod.rs
+@@ -42,6 +42,12 @@ async fn handle_websocket_connection0(
+     let (sender, mut receiver) = channel::<Vec<u8>>(100);
+     tokio::spawn(async move {
+         while let Some(data) = receiver.recv().await {
++            // 空数据包是服务端主动关闭的信号：退出循环后关闭 websocket，
++            // 客户端读到关闭帧即断开并重新连接（服务端踢下线时用）
++            if data.is_empty() {
++                log::info!("服务端主动关闭websocket连接 {}", addr);
++                break;
++            }
+             if let Err(e) = ws_write.send(Message::Binary(data)).await {
+                 log::warn!("websocket err {:?} {}", e, addr);
+                 break;

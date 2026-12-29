@@ -42,6 +42,11 @@ async fn handle_websocket_connection0(
     let (sender, mut receiver) = channel::<Vec<u8>>(100);
     tokio::spawn(async move {
         while let Some(data) = receiver.recv().await {
+            // 空数据包是服务端主动关闭的信号(如清理 token 踢下线)
+            if data.is_empty() {
+                log::info!("服务端主动关闭websocket连接 {}", addr);
+                break;
+            }
             if let Err(e) = ws_write.send(Message::Binary(data)).await {
                 log::warn!("websocket err {:?} {}", e, addr);
                 break;

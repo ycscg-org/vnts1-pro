@@ -1,6 +1,2 @@
 /target/
 **/target/
-ipk/
-apk/
-*.ipk
-*.apk

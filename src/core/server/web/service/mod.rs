@@ -1,3 +1,4 @@
+use tokio::sync::mpsc::Sender;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -354,14 +355,23 @@ impl VntsWebService {
         //    （整组设备记录被清空，记录键即虚拟 IP，等于全部释放，设备可重新注册拿回）
         let mut kicked = 0usize;
         let mut devices = 0usize;
-        let mut pending: Vec<(SocketAddr, bool, Ipv4Addr)> = Vec::new();
+        // 待断开设备：来源地址、是否加密、虚拟IP、该设备的TCP写端(UDP设备为 None)
+        let mut pending: Vec<(SocketAddr, bool, Ipv4Addr, Option<Sender<Vec<u8>>>)> = Vec::new();
         if let Some(network_info) = self.cache.virtual_network.remove(&token) {
             let mut guard = network_info.write();
             devices = guard.clients.len();
-            for (ip, client) in guard.clients.drain() {
+            for (ip, mut client) in guard.clients.drain() {
                 if client.online {
                     kicked += 1;
-                    pending.push((client.address, client.server_secret, Ipv4Addr::from(ip)));
+                    // 登记待断开来源：设备下次发包时会被就地通知断开，
+                    // 即使本次断开包丢失或走错通道，也不会停在"假在线"状态
+                    self.cache.mark_pending_disconnect(client.address);
+                    pending.push((
+                        client.address,
+                        client.server_secret,
+                        Ipv4Addr::from(ip),
+                        client.tcp_sender.take(),
+                    ));
                 }
                 if let Some(key) = client.wireguard {
                     self.cache.wg_group_map.remove(&key);
@@ -372,11 +382,20 @@ impl VntsWebService {
             guard.epoch += 1;
         }
 
-        // 3) 下发断开通知：UDP 设备立即掉线并重新握手注册
-        for (addr, server_secret, virtual_ip) in pending {
+        // 3) 下发断开通知：按设备自己的通道下发；TCP/websocket 设备顺带真正关闭连接
+        for (addr, server_secret, virtual_ip, tcp_sender) in pending {
             match self.disconnect_packet(virtual_ip, addr, server_secret) {
                 Ok(bytes) => {
-                    if let Err(e) = self.udp.send_to(&bytes, addr).await {
+                    if let Some(sender) = tcp_sender {
+                        let udp_fallback = bytes.clone();
+                        if sender.send(bytes).await.is_err() {
+                            // 写端已关闭(连接已断)：退回 UDP 兜底
+                            let _ = self.udp.send_to(&udp_fallback, addr).await;
+                        } else {
+                            // 空包 = 关闭信号，写端据此 shutdown 切断连接
+                            let _ = sender.send(Vec::new()).await;
+                        }
+                    } else if let Err(e) = self.udp.send_to(&bytes, addr).await {
                         log::warn!("踢下线下发失败 {:?} {}: {}", addr, token, e);
                     }
                 }
