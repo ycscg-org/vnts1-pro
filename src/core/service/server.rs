@@ -17,6 +17,7 @@ use crate::core::entity::{
     is_out_ip_stale, ClientInfo, ClientStatusInfo, NetworkInfo, OutIpEntry, SimpleClientInfo,
 };
 use crate::core::store::cache::{AppCache, LinkVntContext, VntContext};
+use crate::core::store::token_store::{TokenRecord, DATE_FMT};
 use crate::error::*;
 use crate::proto::message;
 use crate::proto::message::{DeviceList, RegistrationRequest, RegistrationResponse};
@@ -24,6 +25,39 @@ use crate::protocol::body::ENCRYPTION_RESERVED;
 use crate::protocol::ip_turn_packet::BroadcastPacket;
 use crate::protocol::{control_packet, error_packet, service_packet, NetPacket, Protocol, MAX_TTL};
 use crate::{protocol, ConfigInfo};
+
+/// 服务端以“在线设备”身份出现在客户端设备列表里时使用的名称前缀
+const SERVER_NAME_PREFIX: &str = "服务器";
+
+/// 由 token 管理记录拼出服务端的显示名，把该 token 的有效期嵌进名称，
+/// 使客户端在设备列表里直接看到自己所用 token 的到期情况（纯函数，便于单测）。
+///
+/// - 不在管理列表里（例如白名单未启用）/ 永久有效(0 天)：`服务器-永久有效`
+/// - 设了有效期但尚未首次注册（无启用日期）：`服务器-未激活`
+/// - 到期日已过：`服务器-已过期YYYY-MM-DD`（到期日当天仍算有效）
+/// - 启用日期无法解析：兜底 `服务器`
+/// - 其余：`服务器-到期YYYY-MM-DD`
+fn compose_server_name(record: Option<&TokenRecord>) -> String {
+    let Some(rec) = record else {
+        return format!("{}-永久有效", SERVER_NAME_PREFIX);
+    };
+    if rec.valid_days == 0 {
+        return format!("{}-永久有效", SERVER_NAME_PREFIX);
+    }
+    if rec.activate_date.is_none() {
+        return format!("{}-未激活", SERVER_NAME_PREFIX);
+    }
+    match rec.expire_date() {
+        None => SERVER_NAME_PREFIX.to_string(),
+        Some(expire) => {
+            if rec.expired() {
+                format!("{}-已过期{}", SERVER_NAME_PREFIX, expire.format(DATE_FMT))
+            } else {
+                format!("{}-到期{}", SERVER_NAME_PREFIX, expire.format(DATE_FMT))
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ServerPacketHandler {
@@ -441,11 +475,14 @@ impl ServerPacketHandler {
         response.virtual_netmask = netmask.into();
         response.virtual_ip = virtual_ip;
         response.epoch = register_response.epoch as u32;
-        response.device_info_list = register_response
+        let mut device_info_list: Vec<message::DeviceInfo> = register_response
             .client_list
             .into_iter()
             .map(|v| v.into())
             .collect();
+        // 追加“服务端自身”条目，使客户端注册成功后立即能在设备列表看到服务器与有效期
+        device_info_list.push(self.server_device_info(&group_id, gateway.into()).into());
+        response.device_info_list = device_info_list;
         response.ignored_out_ips = register_response
             .ignored_out_ips
             .into_iter()
@@ -546,19 +583,59 @@ impl ServerPacketHandler {
 }
 
 impl ServerPacketHandler {
+    /// 服务端自身的显示名：按请求方所持 token 现算有效期，改完有效期只要重新拉取列表即生效
+    fn server_display_name(&self, group: &str) -> String {
+        let record = self
+            .cache
+            .token_store
+            .records()
+            .into_iter()
+            .find(|r| r.token == group);
+        compose_server_name(record.as_ref())
+    }
+
+    /// 构造“服务端自身”的在线设备条目
+    ///
+    /// - 地址取该网络的网关：网关是服务端保留地址，注册时自带该地址会被判非法、自动分配也会跳过，
+    ///   因此永远不会与真实设备冲突；同时默认网关是网段内最小可用地址，而客户端只会对“虚拟 IP 比自己大”
+    ///   的对端发起打洞协商，故客户端不会把它当作打洞目标，也不会因此产生额外打洞流量。
+    /// - 名称里嵌入该 token 的有效期，客户端设备列表据此显示。
+    /// - 不设 client_secret、不报子网，避免影响客户端之间的加密协商与子网路由。
+    fn server_device_info(&self, group: &str, gateway: u32) -> SimpleClientInfo {
+        SimpleClientInfo {
+            virtual_ip: gateway,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            name: self.server_display_name(group),
+            client_secret: false,
+            client_secret_hash: vec![],
+            server_secret: false,
+            online: true,
+            wireguard: false,
+            out_ips: vec![],
+        }
+    }
+
     fn poll_device_list<B: AsRef<[u8]>>(
         &self,
         _net_packet: NetPacket<B>,
         _addr: SocketAddr,
         context: &LinkVntContext,
     ) -> Result<Option<NetPacket<Vec<u8>>>> {
-        let guard = context.network_info.read();
-        let ips = clients_info(&guard.clients, context.virtual_ip);
-        let epoch = guard.epoch;
-        drop(guard);
+        let (ips, epoch, gateway) = {
+            let guard = context.network_info.read();
+            (
+                clients_info(&guard.clients, context.virtual_ip),
+                guard.epoch,
+                guard.gateway_ip,
+            )
+        };
         let mut device_list = DeviceList::new();
         device_list.epoch = epoch as u32;
-        device_list.device_info_list = ips.into_iter().map(|v| v.into()).collect();
+        let mut list: Vec<message::DeviceInfo> = ips.into_iter().map(|v| v.into()).collect();
+        // 追加一条“服务端自身”的在线设备：客户端设备列表据此显示服务器状态与该 token 的有效期。
+        // 该条目只用于展示，不参与打洞（原因见 server_device_info 注释）。
+        list.push(self.server_device_info(&context.group, gateway).into());
+        device_list.device_info_list = list;
         let bytes = device_list.write_to_bytes()?;
         let vec = vec![0u8; 12 + bytes.len() + ENCRYPTION_RESERVED];
         let mut device_list_packet = NetPacket::new_encrypt(vec)?;
@@ -972,5 +1049,55 @@ impl From<SimpleClientInfo> for message::DeviceInfo {
             .map(|e| subnet_of(e.network, e.mask))
             .collect();
         dev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_display_name_embeds_token_expiry() {
+        // 不在管理列表里（白名单未启用）：按永久有效展示
+        assert_eq!(compose_server_name(None), "服务器-永久有效");
+
+        // 有效期 0 天：永久有效
+        let mut permanent = TokenRecord::new("t");
+        permanent.valid_days = 0;
+        permanent.activate_date = Some("2026-01-01".to_string());
+        assert_eq!(compose_server_name(Some(&permanent)), "服务器-永久有效");
+
+        // 设了有效期但尚未首次注册：未激活
+        let mut inactive = TokenRecord::new("t");
+        inactive.valid_days = 30;
+        assert_eq!(compose_server_name(Some(&inactive)), "服务器-未激活");
+
+        let today = chrono::Local::now().date_naive();
+
+        // 已过期：启用日 = 今天 - 10 天，有效期 3 天 → 到期日为 7 天前
+        let mut expired = TokenRecord::new("t");
+        expired.valid_days = 3;
+        expired.activate_date = Some(
+            (today - chrono::Duration::days(10))
+                .format(DATE_FMT)
+                .to_string(),
+        );
+        let expired_on = (today - chrono::Duration::days(10))
+            .checked_add_signed(chrono::Duration::days(3))
+            .unwrap();
+        assert_eq!(
+            compose_server_name(Some(&expired)),
+            format!("服务器-已过期{}", expired_on.format(DATE_FMT))
+        );
+
+        // 未到期：启用日 = 今天，有效期 7 天
+        let mut valid = TokenRecord::new("t");
+        valid.valid_days = 7;
+        valid.activate_date = Some(today.format(DATE_FMT).to_string());
+        let expire_on = today.checked_add_signed(chrono::Duration::days(7)).unwrap();
+        assert_eq!(
+            compose_server_name(Some(&valid)),
+            format!("服务器-到期{}", expire_on.format(DATE_FMT))
+        );
     }
 }

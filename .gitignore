@@ -1,2 +1,6 @@
 /target/
 **/target/
+
+#已打过的补丁及历史修改说明文件
+/patchs
+
